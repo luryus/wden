@@ -49,14 +49,14 @@ tabled = "0.22"
 maybe-owned = "0.3.4"
 indicatif = "0.18.2"
 console = "0.16.3"
-rpassword = "7.3.1"
+rpassword = "8.0"
 rayon = "1.10.0"
 zeroizing-alloc = "0.1.0"
 secure_buffer = { path = "../crates/secure_buffer" }
 
 [target.'cfg(windows)'.dependencies]
 clipboard-win = { version = "5.4", features = ["std"] }
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Win32_Security_Cryptography",
     "Security_Credentials_UI",
 ] }
@@ -68,9 +68,9 @@ x11rb = "0.13"
 wl-clipboard-rs = { version = "0.9", features = ["native_lib"] }
 linux-keyutils = { version = "0.2", features = ["std"] }
 simple_pam_auth = { path = "../crates/simple_pam_auth" }
-nix = { version = "0.31", features = ["user"] }
+nix = { version = "0.32", features = ["user"] }
 
 [dev-dependencies]
 reqwest = { version = "0.13", features = ["multipart"] }
-testcontainers = "0.28"
+testcontainers = "0.29"
 tokio-test-shutdown-timeout = "0.0.2"
