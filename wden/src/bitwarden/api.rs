@@ -8,6 +8,7 @@ use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_repr::Deserialize_repr;
 use std::convert::TryInto;
+use std::str::FromStr;
 use std::time::{Duration, SystemTime};
 use std::{collections::HashMap, convert::TryFrom};
 use zeroize::ZeroizeOnDrop;
@@ -203,7 +204,7 @@ impl ApiClient {
                                 {
                                     return TwoFactorProviderType::try_from(provider_id).ok();
                                 }
-                                p.as_str()?.try_into().ok()
+                                p.as_str()?.parse().ok()
                             })
                             .collect()
                     })
@@ -466,10 +467,10 @@ impl TryFrom<u8> for TwoFactorProviderType {
     }
 }
 
-impl TryFrom<&str> for TwoFactorProviderType {
-    type Error = ();
+impl FromStr for TwoFactorProviderType {
+    type Err = ();
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value.parse::<u8>() {
             Ok(n) => n.try_into(),
             _ => Err(()),
