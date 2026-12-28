@@ -59,7 +59,7 @@ impl VaultView {
         // These are stored in user_data. Only the filter results are stored
         // as the table's rows.
         let rows = create_rows(user_data, user_keys);
-        let simsearch = search::get_search_index(user_data);
+        let simsearch = search::get_search_index(user_data).0;
         let view = vault_view(&search_term, &collection_selection, user_data);
 
         let mut vv = VaultView {
