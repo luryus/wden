@@ -39,12 +39,11 @@ cursive_secret_edit_view = { path = "../crates/cursive_secret_edit_view" }
 cursive_file_browser = { path = "../crates/cursive_file_browser" }
 log = "0.4"
 lazy_static = "1.4"
-clap = { version="4", features = ["derive"] }
+clap = { version = "4", features = ["derive"] }
 directories-next = "2.0"
 thiserror = "2.0"
 anyhow = "1.0"
 zeroize = { version = "1.7", features = ["zeroize_derive"] }
-simsearch = "0.4"
 tabled = "0.22"
 maybe-owned = "0.3.4"
 indicatif = "0.18.2"
@@ -53,6 +52,11 @@ rpassword = "8.0"
 rayon = "1.10.0"
 zeroizing-alloc = "0.1.0"
 secure_buffer = { path = "../crates/secure_buffer" }
+nucleo-matcher = { version = "0.3.1", default-features = false, features = [
+    "unicode-normalization",
+    "unicode-casefold",
+] }
+unicode-normalization = "0.1"
 
 [target.'cfg(windows)'.dependencies]
 clipboard-win = { version = "5.4", features = ["std"] }

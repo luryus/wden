@@ -11,7 +11,7 @@ mod lock;
 mod login;
 mod new_dev_verification;
 pub mod panic_handler;
-mod search;
+pub mod search;
 mod sync;
 mod two_factor;
 mod util;

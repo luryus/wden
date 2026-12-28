@@ -1,11 +1,11 @@
 use std::time::{Duration, Instant};
 
-use crate::bitwarden::{
+use crate::{bitwarden::{
     self,
     api::CipherItem,
     cipher::{Cipher, EncMacKeys},
     keys::resolve_item_keys,
-};
+}, ui::search::SearchIndex};
 use bitwarden::api::CipherData;
 use cursive::{
     Cursive, View,
@@ -20,7 +20,6 @@ use cursive::{
 };
 use cursive_table_view::{TableView, TableViewItem};
 use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
-use simsearch::Index;
 use zeroize::ZeroizeOnDrop;
 
 use super::{
@@ -39,7 +38,7 @@ use super::{
 struct VaultView {
     view: OnEventView<LinearLayout>,
     rows: Vec<Row>,
-    simsearch: Index<String>,
+    search_index: SearchIndex,
     search_term: String,
     collection_selection: CollectionSelection,
 }
@@ -59,13 +58,13 @@ impl VaultView {
         // These are stored in user_data. Only the filter results are stored
         // as the table's rows.
         let rows = create_rows(user_data, user_keys);
-        let simsearch = search::get_search_index(user_data);
+        let search_index = search::get_search_index(user_data);
         let view = vault_view(&search_term, &collection_selection, user_data);
 
         let mut vv = VaultView {
             view,
             rows,
-            simsearch,
+            search_index,
             collection_selection,
             search_term,
         };
@@ -108,7 +107,7 @@ impl VaultView {
         }
     }
 
-    fn search_rows(&self) -> Vec<Row> {
+    fn search_rows(&mut self) -> Vec<Row> {
         fn collection_matches(collection: &CollectionSelection, row: &Row) -> bool {
             match collection {
                 CollectionSelection::All => true,
@@ -117,7 +116,7 @@ impl VaultView {
             }
         }
 
-        match search::search_items(&self.search_term, &self.simsearch) {
+        match search::search_items(&self.search_term, &mut self.search_index) {
             Some(matching_items) => matching_items
                 .into_iter()
                 .filter_map(|id| self.rows.iter().find(|r| r.id == id))
