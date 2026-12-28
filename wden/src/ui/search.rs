@@ -5,7 +5,6 @@ use nucleo_matcher::{
     pattern::{Atom, AtomKind, CaseMatching, Normalization},
 };
 use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
-use simsearch::{Index, Options};
 
 use crate::bitwarden::{self, api::CipherData};
 
@@ -15,35 +14,16 @@ pub struct SearchEntry {
     id: String,
     // Normalized (NFC, lower case) search fields
     fields: Vec<String>,
-    searchable: String,
 }
 
 impl SearchEntry {
-    pub fn new(id: String, name: String, uri: Option<String>, username: Option<String>) -> Self {
-        let searchable = if uri.is_some() || username.is_some() {
-            format!(
-                "{name} {} {}",
-                username.as_deref().unwrap_or_default(),
-                uri.as_deref().unwrap_or_default()
-            )
-        } else {
-            // Others: just name
-            name.clone()
-        };
-        let fields = [Some(name), uri, username]
-            .into_iter()
-            .flatten()
-            .map(|f| {
-                let normalized = f.to_lowercase();
-                // TODO NFC
-                normalized
-            })
-            .collect();
-        Self {
-            id,
-            fields,
-            searchable,
+    pub fn new(id: String, mut fields: Vec<String>) -> Self {
+        for f in fields.iter_mut() {
+            let normalized = normalize(f);
+            *f = normalized;
         }
+
+        Self { id, fields }
     }
 
     fn score_atom(
@@ -69,21 +49,12 @@ impl SearchEntry {
     }
 }
 
-impl AsRef<str> for SearchEntry {
-    fn as_ref(&self) -> &str {
-        &self.searchable
-    }
-}
-
 pub struct SearchIndex {
     entries: Vec<SearchEntry>,
     matcher: Matcher,
 }
 
-pub fn search_items_nucleo(
-    query: &str,
-    index: &mut SearchIndex,
-) -> Option<Vec<(String, u32, u32)>> {
+pub fn search_items(query: &str, index: &mut SearchIndex) -> Option<Vec<String>> {
     let query = query.trim();
     if query.is_empty() {
         return None;
@@ -99,7 +70,7 @@ pub fn search_items_nucleo(
                 AtomKind::Fuzzy,
                 false,
             );
-            let qt_normalized = qt.to_string(); // TODO
+            let qt_normalized = normalize(qt);
             (atom, qt_normalized)
         })
         .collect();
@@ -129,44 +100,19 @@ pub fn search_items_nucleo(
 
     Some(
         res.into_iter()
-            .map(|(e, bs, fs)| (e.id.clone(), bs, fs))
+            .map(|(e, _, _)| e.id.clone())
             .collect(),
     )
 }
 
-pub fn search_items(term: &str, simsearch: &Index<String>) -> Option<Vec<String>> {
-    search_items_simsearch(term, simsearch)
-}
-
-pub fn search_items_simsearch(term: &str, simsearch: &Index<String>) -> Option<Vec<String>> {
-    if term.is_empty() {
-        return None;
-    }
-
-    Some(
-        simsearch
-            .search(term)
-            .into_iter()
-            .map(|hit| hit.id)
-            .collect(),
-    )
-}
-
-pub fn get_search_index(ud: &StatefulUserData<Unlocked>) -> (Index<String>, SearchIndex) {
+pub fn get_search_index(ud: &StatefulUserData<Unlocked>) -> SearchIndex {
     let search_entries = get_search_entries(ud).unwrap_or_default();
     new_search_index(search_entries)
 }
 
-pub fn new_search_index(entries: Vec<SearchEntry>) -> (Index<String>, SearchIndex) {
-    let mut ss = Index::with_options(Options::new().limit(30).separators(['@', '/', '\\', '.']));
-    for e in &entries {
-        // SimSearch will still tokenize (split) each of the tokens
-        // that are passed here. Passing them this way just avoids
-        // concatenating them into a string.
-        ss.insert(e.id.clone(), &e.searchable);
-    }
+pub fn new_search_index(entries: Vec<SearchEntry>) -> SearchIndex {
     let matcher = Matcher::new(Config::DEFAULT);
-    (ss, SearchIndex { entries, matcher })
+    SearchIndex { entries, matcher }
 }
 
 fn get_search_entries(ud: &StatefulUserData<'_, Unlocked>) -> Option<Vec<SearchEntry>> {
@@ -184,18 +130,16 @@ fn get_search_entries(ud: &StatefulUserData<'_, Unlocked>) -> Option<Vec<SearchE
                 })?;
 
             // All items: name
-            let name = v.name.decrypt_to_string(&item_keys);
+            let mut fields = vec![v.name.decrypt_to_string(&item_keys)];
             // Login items: url and username
-            let (username, uri) = if let CipherData::Login(l) = &v.data {
+            if let CipherData::Login(l) = &v.data {
                 let username = l.username.decrypt_to_string(&item_keys);
                 let uri = l.uri.decrypt_to_string(&item_keys);
-                (Some(username), Some(uri))
-            } else {
-                // Others: just name
-                (None, None)
-            };
+                fields.push(username);
+                fields.push(uri);
+            }
 
-            Some(SearchEntry::new(k.clone(), name, uri, username))
+            Some(SearchEntry::new(k.clone(), fields))
         })
         .collect();
 
@@ -211,4 +155,10 @@ fn bounded_match(text: &str, qt: &str) -> bool {
           // Subsequent character is not alphanumeric (is whitespace or other boundary character)
           && text[(i + qt.len())..].chars().next().is_none_or(|c| !c.is_alphanumeric())
     })
+}
+
+
+fn normalize(s: &str) -> String {
+    // TODO: NFC
+    s.to_lowercase()
 }
