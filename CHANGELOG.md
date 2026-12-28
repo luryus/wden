@@ -1,5 +1,10 @@
 # Changelog
 
+## next
+
+- Revamped search. Instead of `simsearch`, the `nucleo_matcher` crate is now used for fuzzy searching. Additionally, search now handles word matches a bit better, which should result in better results on top. Search should also be a bit faster in general.
+
+
 ## 0.15.2
 
 - Security: update `rustls-webpki` to remove eMudhra certs from trust store
