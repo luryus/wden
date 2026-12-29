@@ -141,12 +141,15 @@ fn mark_memory_dontdump(allocation: &mut region::Allocation) {
     #[cfg(target_os = "linux")]
     {
         // SAFETY: The allocation instance is known to be valid and page-aligned.
-        unsafe {
+        let ret = unsafe {
             libc::madvise(
                 allocation.as_mut_ptr(),
                 allocation.len(),
                 libc::MADV_DONTDUMP,
-            );
+            )
+        };
+        if ret != 0 {
+            panic!("madvise failed: {}", std::io::Error::last_os_error());
         }
     }
 
