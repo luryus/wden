@@ -6,8 +6,9 @@ use cursive::{
     theme::{BaseColor, Color},
     traits::Nameable,
     view::Margins,
-    views::{Dialog, EditView, LinearLayout, NamedView, PaddedView, TextView},
+    views::{Dialog, LinearLayout, NamedView, PaddedView, TextView},
 };
+use cursive_secret_edit_view::SecretEditView;
 use serde::{Deserialize, Serialize};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
@@ -136,9 +137,8 @@ pub fn lock_vault(c: &mut Cursive) -> anyhow::Result<()> {
 }
 
 fn unlock_dialog(profile_name: &str, email: &str, biometric: bool) -> NamedView<Dialog> {
-    let pw_editview = EditView::new()
-        .secret()
-        .on_submit(|siv, _| submit_unlock(siv))
+    let pw_editview = SecretEditView::new()
+        .on_submit(submit_unlock)
         .with_name(VIEW_NAME_PASSWORD);
 
     let mut dialog = Dialog::around(
@@ -190,9 +190,10 @@ fn start_biometric_unlock(c: &mut Cursive) {
 }
 
 fn submit_unlock(c: &mut Cursive) {
-    // TODO: switch to secure input
     let password = c
-        .call_on_name(VIEW_NAME_PASSWORD, |view: &mut EditView| view.get_content())
+        .call_on_name(VIEW_NAME_PASSWORD, |view: &mut SecretEditView| {
+            view.get_content_vec()
+        })
         .unwrap();
 
     // Check if the current dialog still has the biometric button before replacing it.
@@ -213,7 +214,8 @@ fn submit_unlock(c: &mut Cursive) {
     let token_key = user_data.encrypted_user_key();
     let api_key = user_data.api_key();
 
-    let keys_res = derive_and_check_master_key(&email, password.as_bytes(), pbkdf, token_key);
+    let keys_res = derive_and_check_master_key(&email, password.vec(), pbkdf, token_key);
+    drop(password);
 
     match keys_res {
         Err(e) => {

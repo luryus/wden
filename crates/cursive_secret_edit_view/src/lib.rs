@@ -268,6 +268,13 @@ impl SecretEditView {
         self.content.vec()
     }
 
+    /// Get the current text in a new SecureBufferVec.
+    pub fn get_content_vec(&self) -> SecureBufferVec<256> {
+        let mut sbv = SecureBufferVec::new();
+        sbv.with_vec_mut(|s| s.extend_from_slice(self.content.vec()));
+        sbv
+    }
+
     /// Sets the current content to the given value.
     ///
     /// Convenient chainable method.
