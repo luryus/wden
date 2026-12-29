@@ -3,9 +3,12 @@
 ## next
 
 - Revamped search. Instead of `simsearch`, the `nucleo_matcher` crate is now used for fuzzy searching. Additionally, search now handles word matches a bit better, which should result in better results on top. Search should also be a bit faster in general.
-- Fixed generated biometric locking keys potentially being left readable in Rng state
-- Added extra security hardening to limit how other processes can access wden's memory
-- Improve key handling hygiene for Windows biometric unlock: use process scoped key encryption and keep the key material only in non-swappable memory
+- Improved secrets and memory hygiene in many ways, including: 
+  - Fixed generated biometric locking keys potentially being left readable in Rng state
+  - Added extra security hardening to limit how other processes can access wden's memory
+  - For Windows biometric unlock, use process scoped key encryption and keep the key material only in non-swappable memory
+  - Avoid keeping decrypted password in RAM for clipboard until the password is actually copied
+  - 
 
 ## 0.15.2
 
