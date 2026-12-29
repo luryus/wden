@@ -38,6 +38,10 @@ impl SecretTextView {
     pub fn toggle_hidden(&mut self) {
         self.hidden = !self.hidden;
     }
+
+    pub fn get_content(&self) -> &str {
+        self.content.as_str()
+    }
 }
 
 impl View for SecretTextView {
