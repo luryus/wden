@@ -62,6 +62,6 @@ implication compared to password-only unlock:
     service) could potentially extract the key without passing biometric authentication.
 
   - **Windows**: The key is stored in process memory, encrypted with **DPAPI** (Windows Data
-    Protection API) which is scoped to the current user account. An attacker with access to the
-    process memory **and** the ability to run code as the same user could decrypt the key without
-    passing biometric authentication.
+    Protection API) which is scoped to the current process. A **kernel-level attacker**, or an
+    attacker that can execute code within the wden process, could extract the key without
+    passing Windows Hello authentication.

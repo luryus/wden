@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 
-use zeroize::Zeroizing;
+use secure_buffer::SecureBuffer;
 
 use crate::bitwarden::cipher::EncMacKeys;
 
@@ -9,16 +9,15 @@ pub trait PlatformKeystore {
     fn retrieve_key_to<'a>(&mut self, buf: &'a mut [u8]) -> anyhow::Result<&'a [u8]>;
 
     fn store_enc_mac_keys(&mut self, keys: &EncMacKeys) -> anyhow::Result<()> {
-        let mut buf = Zeroizing::new([0u8; EncMacKeys::total_len()]);
+        let mut buf: SecureBuffer<'_, { EncMacKeys::total_len() }> = SecureBuffer::from_pool();
         keys.store_to_slice(buf.as_mut_slice())?;
-        self.store_key(buf.as_slice())?;
-        Ok(())
+        self.store_key(buf.as_slice())
     }
+
     fn retrieve_enc_mac_keys(&mut self) -> anyhow::Result<EncMacKeys> {
-        let mut buf = Zeroizing::new([0u8; EncMacKeys::total_len()]);
+        let mut buf: SecureBuffer<'_, { EncMacKeys::total_len() }> = SecureBuffer::from_pool();
         let key_data = self.retrieve_key_to(buf.as_mut_slice())?;
-        let keys = EncMacKeys::from_slice(key_data)?;
-        Ok(keys)
+        Ok(EncMacKeys::from_slice(key_data)?)
     }
 }
 
