@@ -1,11 +1,14 @@
 use std::time::{Duration, Instant};
 
-use crate::{bitwarden::{
-    self,
-    api::CipherItem,
-    cipher::{Cipher, EncMacKeys},
-    keys::resolve_item_keys,
-}, ui::search::SearchIndex};
+use crate::{
+    bitwarden::{
+        self,
+        api::CipherItem,
+        cipher::{Cipher, EncMacKeys},
+        keys::resolve_item_keys,
+    },
+    ui::search::SearchIndex,
+};
 use bitwarden::api::CipherData;
 use cursive::{
     Cursive, View,

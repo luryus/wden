@@ -144,22 +144,17 @@ impl VaultwardenClient {
     }
 
     pub async fn get<R: DeserializeOwned>(&self, path: &str) -> Result<R, anyhow::Error> {
-
-            let url = self.base_url.join(path)?;
-            let mut req = self
-                    .reqwest
-                    .get(url)
-                    .header("Bitwarden-Client-Name", "cli")
-                    .header("Bitwarden-Client-Version", "2024.6.2")
-                    .header("Accept", "application/json");
-            if let Some(acctok) = &self.access_token {
-                    req = req.bearer_auth(acctok);
-                } 
-            let resp = req.send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+        let url = self.base_url.join(path)?;
+        let mut req = self
+            .reqwest
+            .get(url)
+            .header("Bitwarden-Client-Name", "cli")
+            .header("Bitwarden-Client-Version", "2024.6.2")
+            .header("Accept", "application/json");
+        if let Some(acctok) = &self.access_token {
+            req = req.bearer_auth(acctok);
+        }
+        let resp = req.send().await?.error_for_status()?.json().await?;
         Ok(resp)
     }
 
@@ -253,9 +248,13 @@ impl VaultwardenClient {
         }
     }
 
-    pub async fn get_user_id( &self,) -> anyhow::Result<String> {
+    pub async fn get_user_id(&self) -> anyhow::Result<String> {
         let profile = self.get_profile().await?;
-        let id = profile.get("id").and_then(|i| i.as_str()).context("id not found in profile response")?.to_owned();
+        let id = profile
+            .get("id")
+            .and_then(|i| i.as_str())
+            .context("id not found in profile response")?
+            .to_owned();
         Ok(id)
     }
 
