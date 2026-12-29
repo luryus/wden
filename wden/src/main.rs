@@ -129,6 +129,7 @@ struct Opts {
 
 #[tokio::main]
 async fn main() {
+    secmem_proc::harden_process().expect("Process hardening failed");
     setup_rayon_thread_pool();
 
     let opts: Opts = Opts::parse();

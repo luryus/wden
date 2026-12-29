@@ -51,6 +51,7 @@ console = "0.16.3"
 rpassword = "8.0"
 rayon = "1.10.0"
 zeroizing-alloc = "0.1.0"
+secmem-proc = "0.3.9"
 secure_buffer = { path = "../crates/secure_buffer" }
 nucleo-matcher = { version = "0.3.1", default-features = false, features = [
     "unicode-normalization",
