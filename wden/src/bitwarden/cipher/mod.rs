@@ -6,7 +6,7 @@ use base64::prelude::*;
 use cbc::cipher::KeyIvInit;
 use hmac::digest::{InvalidLength, MacError};
 use hmac::{Hmac, KeyInit, Mac};
-use rsa::{Oaep, PublicKey, PrivateKey, pkcs8::DecodePrivateKey};
+use rsa::{Oaep, PrivateKey, PublicKey, pkcs8::DecodePrivateKey};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use sha1::Sha1;
 use sha2::Sha256;
@@ -44,6 +44,8 @@ pub enum CipherError {
     KdfError(argon2::Error),
     #[error("RSA Encryption failed")]
     RsaEncryptionFailed(#[from] rsa::Error),
+    #[error("Random number generation failed")]
+    RngFailed(#[from] rand::rngs::SysError),
 }
 
 #[derive(Clone, Default)]
@@ -229,7 +231,8 @@ impl Cipher {
     pub fn encrypt_pub_key(content: &[u8], public_key: &PublicKey) -> Result<Self, CipherError> {
         // Rsa2048OaepSha1B64 is what the Bitwarden frontend uses
         let oaep = rsa::oaep::Oaep::<Sha1>::new();
-        let mut rng = rand::rng();
+        // Use SysRng over ThreadRng because SysRng is stateless; we don't want the rng state to remain in memory.
+        let mut rng = rand::rngs::SysRng;
         let enc_data = public_key.encrypt(&mut rng, oaep, content)?;
 
         Ok(Self::Value {

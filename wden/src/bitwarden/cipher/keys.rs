@@ -1,6 +1,5 @@
 use base64::prelude::*;
 use hkdf::Hkdf;
-use rand::Rng;
 use rsa::{PublicKey, pkcs8::DecodePrivateKey};
 use secure_buffer::SecureBuffer;
 use serde::{Deserialize, Serialize, de::Visitor};
@@ -154,15 +153,18 @@ impl EncMacKeys {
         &self.1
     }
 
-    pub fn secure_generate() -> Self {
+    pub fn secure_generate() -> Result<Self, CipherError> {
+        use rand::TryRng;
+
         let mut enc = EncryptionKey::new();
         let mut mac = MacKey::new();
 
-        let mut rng = rand::rng();
-        rng.fill_bytes(enc.0.as_mut_slice());
-        rng.fill_bytes(mac.0.as_mut_slice());
+        // Use SysRng over ThreadRng because SysRng is stateless; we don't want the rng state to remain in memory.
+        let mut rng = rand::rngs::SysRng;
+        rng.try_fill_bytes(enc.0.as_mut_slice())?;
+        rng.try_fill_bytes(mac.0.as_mut_slice())?;
 
-        Self(enc, mac)
+        Ok(Self(enc, mac))
     }
 
     pub const fn total_len() -> usize {

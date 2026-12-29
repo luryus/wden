@@ -82,7 +82,7 @@ pub fn lock_vault(c: &mut Cursive) -> anyhow::Result<()> {
     let use_biometric =
         ud.global_settings().use_biometric_unlock && biometric::is_biometric_unlock_supported();
 
-    let lock_key = EncMacKeys::secure_generate();
+    let lock_key = EncMacKeys::secure_generate()?;
     let enc_lock_data = EncryptedLockData {
         search_filter: search_term,
         token: ud.get_token_object().clone(),
