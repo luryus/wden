@@ -15,10 +15,11 @@ use zeroize::{ZeroizeOnDrop, Zeroizing};
 use crate::{
     bitwarden::{
         api::TokenResponseSuccess,
+        apikey::ApiKey,
         cipher::{self, Cipher, CipherError, EncMacKeys, MasterKey},
     },
     ui::{biometric, util::cursive_ext::CursiveErrorExt},
-    util::{keystore, slice_writer::SliceWriter},
+    util::keystore,
 };
 
 use super::{util::cursive_ext::CursiveExt, vault_table};
@@ -27,48 +28,74 @@ const VIEW_NAME_PASSWORD: &str = "password";
 const VIEW_NAME_BIOMETRIC_ERROR: &str = "biometric_error";
 const VIEW_NAME_UNLOCK_DIALOG: &str = "unlock_dialog";
 
-const LOCK_DATA_SERIALIZED_MAX_SIZE: usize = 16_000;
+const LOCK_DATA_SERIALIZED_MAX_SIZE: usize = 32 * 1024;
 
 #[derive(Serialize, Deserialize, ZeroizeOnDrop)]
-pub struct EncryptedLockData {
+pub struct LockData {
     search_filter: String,
-    token: TokenResponseSuccess,
-    #[zeroize(skip)] // MasterKey zeroizes itself
-    master_key: Option<MasterKey>,
+    #[zeroize(skip)] // TokenResponseSuccess zeroizes itself on drop
+    token: Arc<TokenResponseSuccess>,
+    #[zeroize(skip)] // ApiKey zeroizes itself on drop
+    api_key: Option<Arc<ApiKey>>,
+}
+
+pub struct EncryptedLockData {
+    lock_data: Cipher,
+    master_key: Option<Cipher>,
 }
 
 impl EncryptedLockData {
-    pub fn encrypt(&self, keys: &EncMacKeys) -> anyhow::Result<Cipher> {
-        // Use a static size buffer to try to keep zeroizing effective
-        let mut buf = Zeroizing::new([0u8; LOCK_DATA_SERIALIZED_MAX_SIZE]);
-        let mut writer = SliceWriter::new(buf.as_mut_slice());
-        serde_json::to_writer(&mut writer, self)?;
-        let written = writer.written_len();
-
-        let data = &buf[..written];
-        let enc = Cipher::encrypt(data, keys)?;
-
-        Ok(enc)
+    pub fn decrypt_data(&self, keys: &EncMacKeys) -> anyhow::Result<LockData> {
+        LockData::decrypt_from(&self.lock_data, keys)
     }
 
-    pub fn decrypt_from(cipher: &Cipher, keys: &EncMacKeys) -> anyhow::Result<Self> {
-        let mut buf = Zeroizing::new([0u8; LOCK_DATA_SERIALIZED_MAX_SIZE]);
+    pub fn decrypt_master_key(&self, keys: &EncMacKeys) -> anyhow::Result<MasterKey> {
+        let enc = self.master_key.as_ref().context("Master key not present")?;
+        Ok(MasterKey::decrypt_from(enc, keys)?)
+    }
+}
+
+impl LockData {
+    fn encrypt(&self, keys: &EncMacKeys) -> anyhow::Result<Cipher> {
+        // Use a static size buffer to try to keep zeroizing effective
+        let mut buf = Zeroizing::new(vec![0u8; LOCK_DATA_SERIALIZED_MAX_SIZE].into_boxed_slice());
+        let mut cursor = std::io::Cursor::new(buf.as_mut());
+        serde_json::to_writer(&mut cursor, self)?;
+
+        let written = cursor.position() as usize;
+        Ok(Cipher::encrypt(&buf[..written], keys)?)
+    }
+
+    fn decrypt_from(cipher: &Cipher, keys: &EncMacKeys) -> anyhow::Result<Self> {
+        // Add one block buffer so that padding fits if the data happens to be almost max size
+        const AES_PADDING: usize = 16;
+        let mut buf = Zeroizing::new(
+            vec![0u8; LOCK_DATA_SERIALIZED_MAX_SIZE + AES_PADDING].into_boxed_slice(),
+        );
         let decrypted_buf = cipher
-            .decrypt_to(keys, buf.as_mut_slice())
+            .decrypt_to(keys, &mut buf)
             .context("Decrypting locked data failed")?;
 
         serde_json::from_slice(decrypted_buf).context("Deserializing lock data failed")
     }
 }
 
-pub fn lock_vault(c: &mut Cursive) -> anyhow::Result<()> {
+pub fn lock_vault(c: &mut Cursive) {
+    try_lock_vault(c).expect("Locking vault failed. Exiting as a failsafe.")
+}
+
+fn try_lock_vault(c: &mut Cursive) -> anyhow::Result<()> {
     if c.get_user_data().with_locked_state().is_some() {
         // Already locked
         return Ok(());
     }
 
     // Get the search term, we will want to restore it after unlocking
-    let (search_term, collection_selection) = vault_table::get_filters(c).unwrap_or_default();
+    let (mut search_term, collection_selection) = vault_table::get_filters(c).unwrap_or_default();
+    // Don't store arbitrarily long search queries
+    if search_term.len() > 1024 {
+        search_term.truncate(search_term.floor_char_boundary(1024));
+    }
 
     // Remove all layers
     c.clear_layers();
@@ -84,10 +111,15 @@ pub fn lock_vault(c: &mut Cursive) -> anyhow::Result<()> {
         ud.global_settings().use_biometric_unlock && biometric::is_biometric_unlock_supported();
 
     let lock_key = EncMacKeys::secure_generate()?;
-    let enc_lock_data = EncryptedLockData {
+    let enc_master_key = if use_biometric {
+        Some(ud.master_key().encrypt(&lock_key)?)
+    } else {
+        None
+    };
+    let enc_lock_data = LockData {
         search_filter: search_term,
-        token: ud.get_token_object().clone(),
-        master_key: use_biometric.then(|| ud.master_key().clone()),
+        token: ud.token(),
+        api_key: ud.api_key(),
     }
     .encrypt(&lock_key)?;
 
@@ -120,7 +152,10 @@ pub fn lock_vault(c: &mut Cursive) -> anyhow::Result<()> {
 
     // Clear all keys from memory, and get stored email
     let ud = ud.into_locked(
-        enc_lock_data,
+        EncryptedLockData {
+            lock_data: enc_lock_data,
+            master_key: enc_master_key,
+        },
         user_encrypted_lock_key,
         keystore,
         collection_selection,
@@ -212,7 +247,6 @@ fn submit_unlock(c: &mut Cursive) {
     let pbkdf = user_data.pbkdf();
     let email = user_data.email().clone();
     let token_key = user_data.encrypted_user_key();
-    let api_key = user_data.api_key();
 
     let keys_res = derive_and_check_master_key(&email, password.vec(), pbkdf, token_key);
     drop(password);
@@ -238,12 +272,13 @@ fn submit_unlock(c: &mut Cursive) {
         }
         Ok(master_key) => {
             // Success. Decrypt the lock key, and then decrypt the lock data using that.
-            let user_data = user_data.into_unlocking(master_key, api_key);
+            let user_data = user_data.into_unlocking(master_key);
 
             match user_data.decrypt_lock_data() {
                 Ok(mut lock_data) => {
                     let collection_selection = user_data.collection_selection();
-                    let _ = user_data.into_unlocked(Arc::new(lock_data.token.clone()));
+                    let _ =
+                        user_data.into_unlocked(lock_data.token.clone(), lock_data.api_key.take());
 
                     vault_table::show_vault_with_filters(
                         c,
@@ -280,7 +315,6 @@ fn unlock_with_biometric_keys(cursive: &mut Cursive) {
 
     // Get stuff from user data
     let user_data = cursive.get_user_data().with_locked_state().unwrap();
-    let api_key = user_data.api_key();
 
     let res = (|| -> anyhow::Result<_> {
         let keystore = user_data
@@ -290,13 +324,14 @@ fn unlock_with_biometric_keys(cursive: &mut Cursive) {
             .borrow_mut()
             .retrieve_enc_mac_keys()
             .context("Retrieving biometric key failed")?;
-        let mut lock_data =
-            EncryptedLockData::decrypt_from(user_data.encrypted_lock_data(), &lock_key)
-                .context("Decrypting lock data failed")?;
-        let master_key = lock_data
-            .master_key
-            .take()
-            .context("Master key was not stored in lock data")?;
+        let lock_data = user_data
+            .encrypted_lock_data()
+            .decrypt_data(&lock_key)
+            .context("Decrypting lock data failed")?;
+        let master_key = user_data
+            .encrypted_lock_data()
+            .decrypt_master_key(&lock_key)
+            .context("Decrypting master key failed")?;
         Ok((lock_data, master_key))
     })();
 
@@ -307,10 +342,11 @@ fn unlock_with_biometric_keys(cursive: &mut Cursive) {
         }
         Ok((mut lock_data, master_key)) => {
             let master_key = Arc::new(master_key);
-            let user_data = user_data.into_unlocking(master_key, api_key);
+            let api_key = lock_data.api_key.take();
+            let user_data = user_data.into_unlocking(master_key);
 
             let collection_selection = user_data.collection_selection();
-            let _ = user_data.into_unlocked(Arc::new(lock_data.token.clone()));
+            let _ = user_data.into_unlocked(lock_data.token.clone(), api_key);
 
             vault_table::show_vault_with_filters(
                 cursive,
@@ -318,5 +354,61 @@ fn unlock_with_biometric_keys(cursive: &mut Cursive) {
                 collection_selection,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn lock_data() -> LockData {
+        serde_json::from_value(json!({
+            "search_filter": "café \"work\"",
+            "token": {
+                "key": "",
+                "private_key": "",
+                "access_token": "test-access",
+                "expires_in": 3600,
+                "refresh_token": "test-refresh",
+                "two_factor_token": "test-2fa"
+            },
+            "api_key": null
+        }))
+        .unwrap()
+    }
+
+    fn assert_round_trip(data: &LockData) {
+        let keys = EncMacKeys::secure_generate().unwrap();
+        let encrypted = data.encrypt(&keys).unwrap();
+        let restored = LockData::decrypt_from(&encrypted, &keys).unwrap();
+        assert_eq!(
+            serde_json::to_value(&restored).unwrap(),
+            serde_json::to_value(data).unwrap()
+        );
+    }
+
+    #[test]
+    fn lock_data_round_trip_without_api_key() {
+        assert_round_trip(&lock_data());
+    }
+
+    #[test]
+    fn lock_data_round_trip_with_api_key() {
+        let mut data = lock_data();
+        data.api_key = Some(Arc::new(ApiKey {
+            email: "user@example.com".into(),
+            client_id: "test-client".into(),
+            client_secret: "test-secret".into(),
+        }));
+        assert_round_trip(&data);
+    }
+
+    #[test]
+    fn lock_data_round_trip_at_size_limit() {
+        let mut data = lock_data();
+        let remaining = LOCK_DATA_SERIALIZED_MAX_SIZE - serde_json::to_vec(&data).unwrap().len();
+        data.search_filter.push_str(&"x".repeat(remaining));
+        assert_round_trip(&data);
     }
 }

@@ -551,6 +551,44 @@ mod tests {
     }
 
     #[test]
+    fn test_master_key_encryption_round_trip() {
+        let master_key = MasterKey::from_base64(testdata::USER_MASTER_KEY_PBKDF2_B64).unwrap();
+        let keys = EncMacKeys::secure_generate().unwrap();
+        let encrypted = master_key.encrypt(&keys).unwrap();
+        let decrypted = MasterKey::decrypt_from(&encrypted, &keys).unwrap();
+
+        assert_eq!(
+            decrypted.base64_encoded().as_str(),
+            testdata::USER_MASTER_KEY_PBKDF2_B64
+        );
+    }
+
+    #[test]
+    fn test_master_key_decryption_rejects_wrong_keys() {
+        let master_key = MasterKey::from_base64(testdata::USER_MASTER_KEY_PBKDF2_B64).unwrap();
+        let keys = EncMacKeys::secure_generate().unwrap();
+        let wrong_keys = EncMacKeys::secure_generate().unwrap();
+        let encrypted = master_key.encrypt(&keys).unwrap();
+
+        assert!(matches!(
+            MasterKey::decrypt_from(&encrypted, &wrong_keys),
+            Err(CipherError::MacVerificationFailed(_))
+        ));
+    }
+
+    #[test]
+    fn test_master_key_decryption_rejects_invalid_lengths() {
+        let keys = EncMacKeys::secure_generate().unwrap();
+        for len in [31, 33] {
+            let encrypted = Cipher::encrypt(&[0; 33][..len], &keys).unwrap();
+            assert!(matches!(
+                MasterKey::decrypt_from(&encrypted, &keys),
+                Err(CipherError::InvalidKeyLength)
+            ));
+        }
+    }
+
+    #[test]
     fn test_create_master_password_hash() {
         let master_key = MasterKey::from_base64(testdata::USER_MASTER_KEY_PBKDF2_B64)
             .expect("Master key decoding failed");

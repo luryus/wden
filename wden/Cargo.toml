@@ -28,7 +28,7 @@ argon2 = { version = "0.6", features = ["zeroize"] }
 
 uuid = { version = "1.23", features = ["v4"] }
 
-serde = { version = "1.0", features = ["derive"] }
+serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 serde_repr = "0.1"
 tokio = { version = "1.48", features = ["full"] }

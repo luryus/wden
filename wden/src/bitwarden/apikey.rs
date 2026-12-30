@@ -1,6 +1,7 @@
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json;
+use zeroize::ZeroizeOnDrop;
 
 use super::cipher::{self, Cipher, PbkdfParameters, get_pbkdf};
 
@@ -13,7 +14,7 @@ const DEFAULT_PBKDF_PARAMS: PbkdfParameters = PbkdfParameters {
     parallelism: 1,
 };
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, ZeroizeOnDrop)]
 pub struct ApiKey {
     pub email: String,
     pub client_id: String,

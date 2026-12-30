@@ -2,7 +2,6 @@ use base64::prelude::*;
 use hkdf::Hkdf;
 use rsa::{PublicKey, pkcs8::DecodePrivateKey};
 use secure_buffer::SecureBuffer;
-use serde::{Deserialize, Serialize, de::Visitor};
 use sha2::Sha256;
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
@@ -18,6 +17,23 @@ impl MasterKey {
 
     pub(super) fn buf_mut(&mut self) -> &mut [u8] {
         self.0.as_mut_slice()
+    }
+
+    // Encrypts this MasterKey into a cipher using given EncMacKeys.
+    // The result is decryptable with the same keys using decrypt_from.
+    pub fn encrypt(&self, keys: &EncMacKeys) -> Result<Cipher, CipherError> {
+        Cipher::encrypt(self.0.as_slice(), keys)
+    }
+
+    pub fn decrypt_from(cipher: &Cipher, keys: &EncMacKeys) -> Result<Self, CipherError> {
+        let mut buf = SecureBuffer::<{ secure_buffer::MAX_LEN }>::from_pool();
+        let dec_cipher = cipher.decrypt_to(keys, buf.as_mut_slice())?;
+        if dec_cipher.len() != CREDENTIAL_LEN {
+            return Err(CipherError::InvalidKeyLength);
+        }
+        let mut mk = Self::new();
+        mk.buf_mut().copy_from_slice(dec_cipher);
+        Ok(mk)
     }
 
     #[cfg(test)]
@@ -37,68 +53,6 @@ impl MasterKey {
     #[cfg(test)]
     pub(super) fn base64_encoded(&self) -> Zeroizing<String> {
         BASE64_STANDARD.encode(self.0.as_slice()).into()
-    }
-}
-
-impl Clone for MasterKey {
-    fn clone(&self) -> Self {
-        let mut new_key = Self::new();
-        new_key.buf_mut().copy_from_slice(self.0.as_slice());
-        new_key
-    }
-}
-
-impl Serialize for MasterKey {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_bytes(self.0.as_slice())
-    }
-}
-
-impl<'de> Deserialize<'de> for MasterKey {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        deserializer.deserialize_bytes(MasterKeyBytesVisitor)
-    }
-}
-
-struct MasterKeyBytesVisitor;
-impl<'de> Visitor<'de> for MasterKeyBytesVisitor {
-    type Value = MasterKey;
-
-    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(formatter, "exactly {} bytes", CREDENTIAL_LEN)
-    }
-
-    fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E>
-    where
-        E: serde::de::Error,
-    {
-        if v.len() != CREDENTIAL_LEN {
-            Err(E::invalid_length(v.len(), &self))
-        } else {
-            let mut master_key = MasterKey::new();
-            master_key.buf_mut().copy_from_slice(v);
-            Ok(master_key)
-        }
-    }
-
-    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-    where
-        A: serde::de::SeqAccess<'de>,
-    {
-        let mut master_key = MasterKey::new();
-        let buf = master_key.buf_mut();
-        for (i, byte) in buf.iter_mut().enumerate() {
-            *byte = seq
-                .next_element()?
-                .ok_or_else(|| serde::de::Error::invalid_length(i, &self))?;
-        }
-        Ok(master_key)
     }
 }
 

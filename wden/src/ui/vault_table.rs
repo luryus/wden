@@ -27,7 +27,7 @@ use zeroize::ZeroizeOnDrop;
 
 use super::{
     collections::{CollectionSelection, show_collection_filter},
-    util::cursive_ext::{CursiveErrorExt, CursiveExt},
+    util::cursive_ext::CursiveExt,
 };
 use super::{
     data::{StatefulUserData, Unlocked},
@@ -231,11 +231,7 @@ fn vault_view(
         .on_event(Event::CtrlChar('s'), |siv| {
             do_sync(siv, false);
         })
-        .on_event(Event::CtrlChar('l'), |siv| {
-            if let Err(e) = lock_vault(siv) {
-                e.fatal_err_dialog(siv);
-            }
-        })
+        .on_event(Event::CtrlChar('l'), lock_vault)
         .on_event('p', |siv| {
             copy_current_item_field(siv, Copyable::Password);
         })

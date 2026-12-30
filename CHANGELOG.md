@@ -8,7 +8,7 @@
   - Added extra security hardening to limit how other processes can access wden's memory
   - For Windows biometric unlock, use process scoped key encryption and keep the key material only in non-swappable memory
   - Avoid keeping decrypted password in RAM for clipboard until the password is actually copied
-  - 
+  - Tighten locking behaviour
 
 ## 0.15.2
 

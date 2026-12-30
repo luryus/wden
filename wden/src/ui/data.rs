@@ -5,7 +5,7 @@ use crate::{
         cipher::{self, Cipher, EncMacKeys, MasterKey, MasterPasswordHash, PbkdfParameters},
     },
     profile::{GlobalSettings, ProfileStore},
-    ui::lock::EncryptedLockData,
+    ui::lock::{EncryptedLockData, LockData},
     util::keystore::PlatformKeystore,
 };
 use anyhow::Context;
@@ -161,21 +161,23 @@ pub struct Locked {
     vault_data: Arc<HashMap<String, CipherItem>>,
     organizations: Arc<HashMap<String, Organization>>,
     collections: Arc<HashMap<String, Collection>>,
-    encrypted_lock_data: cipher::Cipher,
+    encrypted_lock_data: EncryptedLockData,
     user_pw_encrypted_lock_key: Cipher,
     keystore: Option<Box<RefCell<dyn PlatformKeystore>>>,
     collection_selection: CollectionSelection,
-    api_key: Option<Arc<ApiKey>>,
 }
 
 pub struct Unlocking {
-    logged_in_data: LoggedIn,
-    vault_data: Arc<HashMap<String, CipherItem>>,
-    organizations: Arc<HashMap<String, Organization>>,
-    collections: Arc<HashMap<String, Collection>>,
-    encrypted_lock_data: cipher::Cipher,
-    user_pw_encrypted_lock_key: Cipher,
-    collection_selection: CollectionSelection,
+    locked_data: Locked,
+    master_key: Arc<MasterKey>,
+}
+
+impl Unlocking {
+    fn decrypt_keys(&self) -> anyhow::Result<EncMacKeys> {
+        let token_key = &self.locked_data.encrypted_user_key;
+        let master_key = &self.master_key;
+        decrypt_symmetric_keys(token_key, master_key).context("Decrypting keys failed")
+    }
 }
 
 enum AppStateData {
@@ -431,7 +433,7 @@ impl<'a> StatefulUserData<'a, Unlocked> {
 
     pub fn into_locked(
         self,
-        encrypted_lock_data: Cipher,
+        encrypted_lock_data: EncryptedLockData,
         user_pw_encrypted_lock_key: Cipher,
         keystore: Option<Box<RefCell<dyn PlatformKeystore>>>,
         collection_selection: CollectionSelection,
@@ -457,7 +459,6 @@ impl<'a> StatefulUserData<'a, Unlocked> {
             user_pw_encrypted_lock_key,
             keystore,
             collection_selection,
-            api_key: unlocked_data.logged_in_data.refreshing_data.api_key,
         };
 
         self.user_data.state_data = AppStateData::Locked(locked_data);
@@ -507,12 +508,20 @@ impl<'a> StatefulUserData<'a, Unlocked> {
         self.state().get_org_keys_for_vault()
     }
 
-    pub fn get_token_object(&self) -> &TokenResponseSuccess {
-        &self.state().token
+    pub fn token(&self) -> Arc<TokenResponseSuccess> {
+        self.state().token.clone()
     }
 
     pub fn master_key(&self) -> &MasterKey {
         &self.state().logged_in_data.refreshing_data.master_key
+    }
+
+    pub fn api_key(&self) -> Option<Arc<ApiKey>> {
+        self.state().logged_in_data.refreshing_data.api_key.clone()
+    }
+
+    pub fn email(&self) -> &Arc<String> {
+        &self.state().logged_in_data.refreshing_data.email
     }
 }
 
@@ -521,31 +530,41 @@ impl<'a> StatefulUserData<'a, Unlocking> {
         get_state_data!(&self.user_data.state_data, AppStateData::Unlocking)
     }
 
-    pub fn decrypt_lock_data(&self) -> anyhow::Result<EncryptedLockData> {
+    pub fn decrypt_lock_data(&self) -> anyhow::Result<LockData> {
         let s = self.state();
-        let keys = s
-            .logged_in_data
-            .decrypt_keys()
-            .context("Decrypting keys failed")?;
+        let keys = s.decrypt_keys()?;
 
-        let lock_keys = EncMacKeys::decrypt_from(&s.user_pw_encrypted_lock_key, &keys)?;
-        EncryptedLockData::decrypt_from(&s.encrypted_lock_data, &lock_keys)
+        let lock_keys = EncMacKeys::decrypt_from(&s.locked_data.user_pw_encrypted_lock_key, &keys)?;
+        s.locked_data.encrypted_lock_data.decrypt_data(&lock_keys)
     }
 
     pub fn collection_selection(&self) -> CollectionSelection {
-        self.state().collection_selection.clone()
+        self.state().locked_data.collection_selection.clone()
     }
 
-    pub fn into_unlocked(self, token: Arc<TokenResponseSuccess>) -> StatefulUserData<'a, Unlocked> {
+    pub fn into_unlocked(
+        self,
+        token: Arc<TokenResponseSuccess>,
+        api_key: Option<Arc<ApiKey>>,
+    ) -> StatefulUserData<'a, Unlocked> {
         let state_data =
             std::mem::replace(&mut self.user_data.state_data, AppStateData::Intermediate);
         let unlocking_data = get_state_data!(state_data, AppStateData::Unlocking);
+        let locked_data = unlocking_data.locked_data;
 
         let unlocked_data = Unlocked {
-            logged_in_data: unlocking_data.logged_in_data,
-            organizations: unlocking_data.organizations,
-            vault_data: unlocking_data.vault_data,
-            collections: unlocking_data.collections,
+            logged_in_data: LoggedIn {
+                refreshing_data: Refreshing {
+                    email: locked_data.email,
+                    pbkdf: locked_data.pbkdf,
+                    master_key: unlocking_data.master_key,
+                    api_key,
+                },
+                encrypted_user_key: locked_data.encrypted_user_key,
+            },
+            organizations: locked_data.organizations,
+            vault_data: locked_data.vault_data,
+            collections: locked_data.collections,
             token,
         };
 
@@ -568,10 +587,6 @@ impl<'a> StatefulUserData<'a, Locked> {
         &self.state().pbkdf
     }
 
-    pub fn api_key(&self) -> Option<Arc<ApiKey>> {
-        self.state().api_key.clone()
-    }
-
     pub fn encrypted_user_key(&self) -> &Cipher {
         &self.state().encrypted_user_key
     }
@@ -584,35 +599,18 @@ impl<'a> StatefulUserData<'a, Locked> {
         self.state().keystore.as_ref().map(|x| x.as_ref())
     }
 
-    pub fn encrypted_lock_data(&self) -> &Cipher {
+    pub fn encrypted_lock_data(&self) -> &EncryptedLockData {
         &self.state().encrypted_lock_data
     }
 
-    pub fn into_unlocking(
-        self,
-        master_key: Arc<MasterKey>,
-        api_key: Option<Arc<ApiKey>>,
-    ) -> StatefulUserData<'a, Unlocking> {
+    pub fn into_unlocking(self, master_key: Arc<MasterKey>) -> StatefulUserData<'a, Unlocking> {
         let state_data =
             std::mem::replace(&mut self.user_data.state_data, AppStateData::Intermediate);
         let locked_data = get_state_data!(state_data, AppStateData::Locked);
 
         let unlocking_data = Unlocking {
-            logged_in_data: LoggedIn {
-                refreshing_data: Refreshing {
-                    email: locked_data.email,
-                    pbkdf: locked_data.pbkdf,
-                    master_key,
-                    api_key,
-                },
-                encrypted_user_key: locked_data.encrypted_user_key,
-            },
-            organizations: locked_data.organizations,
-            vault_data: locked_data.vault_data,
-            collections: locked_data.collections,
-            encrypted_lock_data: locked_data.encrypted_lock_data,
-            collection_selection: locked_data.collection_selection,
-            user_pw_encrypted_lock_key: locked_data.user_pw_encrypted_lock_key,
+            locked_data,
+            master_key,
         };
 
         self.user_data.state_data = AppStateData::Unlocking(unlocking_data);
