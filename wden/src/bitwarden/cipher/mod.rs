@@ -209,13 +209,13 @@ impl Cipher {
         // Generate iv of 128 bits (AES block size)
         let iv: [u8; 128 / 8] = rand::random();
         let iv = Vec::from(iv);
-        let aes = Aes256CbcEnc::new_from_slices(keys.enc().data(), &iv)
+        let aes = Aes256CbcEnc::new_from_slices(keys.enc(), &iv)
             .map_err(CipherError::InvalidKeyOrIvLength)?;
 
         let ct = aes.encrypt_padded_vec::<Pkcs7>(content);
 
-        let mut hmac = HmacSha256::new_from_slice(keys.mac().data())
-            .map_err(CipherError::InvalidKeyOrIvLength)?;
+        let mut hmac =
+            HmacSha256::new_from_slice(keys.mac()).map_err(CipherError::InvalidKeyOrIvLength)?;
         hmac.update(&iv);
         hmac.update(&ct);
         let mac = hmac.finalize().into_bytes().to_vec();
@@ -298,14 +298,14 @@ impl Cipher {
             type Aes256CbcDec = cbc::Decryptor<Aes256>;
             type HmacSha256 = Hmac<Sha256>;
 
-            let mut hmac = HmacSha256::new_from_slice(keys.mac().data()).unwrap();
+            let mut hmac = HmacSha256::new_from_slice(keys.mac()).unwrap();
 
             hmac.update(iv);
             hmac.update(ct);
             hmac.verify_slice(mac)
                 .map_err(CipherError::MacVerificationFailed)?;
 
-            let aes = Aes256CbcDec::new_from_slices(keys.enc().data(), iv.as_slice())
+            let aes = Aes256CbcDec::new_from_slices(keys.enc(), iv.as_slice())
                 .context("Initializing AES failed")?;
 
             let decrypted = aes
@@ -327,14 +327,14 @@ impl Cipher {
             type Aes256CbcDec = cbc::Decryptor<Aes256>;
             type HmacSha256 = Hmac<Sha256>;
 
-            let mut hmac = HmacSha256::new_from_slice(keys.mac().data()).unwrap();
+            let mut hmac = HmacSha256::new_from_slice(keys.mac()).unwrap();
             let data = [&iv[..], &ct[..]].concat();
 
             hmac.update(&data);
             hmac.verify_slice(mac)
                 .map_err(CipherError::MacVerificationFailed)?;
 
-            let aes = Aes256CbcDec::new_from_slices(keys.enc().data(), iv.as_slice())
+            let aes = Aes256CbcDec::new_from_slices(keys.enc(), iv.as_slice())
                 .context("Initializing AES failed")?;
 
             let decrypted = aes

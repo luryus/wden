@@ -73,52 +73,37 @@ impl Default for MasterPasswordHash {
     }
 }
 
-pub struct EncryptionKey(SecureBuffer<'static, CREDENTIAL_LEN>);
-impl EncryptionKey {
-    fn new() -> Self {
-        Self(SecureBuffer::from_pool())
-    }
-
-    pub(super) fn data(&self) -> &[u8] {
-        self.0.as_slice()
-    }
-}
-
-pub struct MacKey(SecureBuffer<'static, CREDENTIAL_LEN>);
-impl MacKey {
-    fn new() -> Self {
-        Self(SecureBuffer::from_pool())
-    }
-
-    pub(super) fn data(&self) -> &[u8] {
-        self.0.as_slice()
-    }
-}
-
-pub struct EncMacKeys(EncryptionKey, MacKey);
+pub struct EncMacKeys(SecureBuffer<'static, { EncMacKeys::total_len() }>);
 impl EncMacKeys {
-    pub fn new(enc: EncryptionKey, mac: MacKey) -> Self {
-        Self(enc, mac)
+    fn empty() -> Self {
+        Self(SecureBuffer::from_pool())
     }
-    pub fn enc(&self) -> &EncryptionKey {
-        &self.0
+
+    fn enc_mut(&mut self) -> &mut [u8] {
+        &mut self.0.as_mut_slice()[..CREDENTIAL_LEN]
     }
-    pub fn mac(&self) -> &MacKey {
-        &self.1
+
+    fn mac_mut(&mut self) -> &mut [u8] {
+        &mut self.0.as_mut_slice()[CREDENTIAL_LEN..]
+    }
+
+    pub(super) fn enc(&self) -> &[u8] {
+        &self.0.as_slice()[..CREDENTIAL_LEN]
+    }
+    pub(super) fn mac(&self) -> &[u8] {
+        &self.0.as_slice()[CREDENTIAL_LEN..]
     }
 
     pub fn secure_generate() -> Result<Self, CipherError> {
         use rand::TryRng;
 
-        let mut enc = EncryptionKey::new();
-        let mut mac = MacKey::new();
+        let mut emk = Self::empty();
 
         // Use SysRng over ThreadRng because SysRng is stateless; we don't want the rng state to remain in memory.
         let mut rng = rand::rngs::SysRng;
-        rng.try_fill_bytes(enc.0.as_mut_slice())?;
-        rng.try_fill_bytes(mac.0.as_mut_slice())?;
+        rng.try_fill_bytes(emk.0.as_mut_slice())?;
 
-        Ok(Self(enc, mac))
+        Ok(emk)
     }
 
     pub const fn total_len() -> usize {
@@ -129,10 +114,7 @@ impl EncMacKeys {
         if buf.len() < Self::total_len() {
             return Err(CipherError::InvalidKeyLength);
         }
-
-        buf[..32].copy_from_slice(self.enc().data());
-        buf[32..].copy_from_slice(self.mac().data());
-
+        buf[..self.0.len()].copy_from_slice(self.0.as_slice());
         Ok(())
     }
 
@@ -140,29 +122,15 @@ impl EncMacKeys {
         if buf.len() != Self::total_len() {
             return Err(CipherError::InvalidKeyLength);
         }
-
-        let mut enc_key = EncryptionKey::new();
-        let mut mac_key = MacKey::new();
-
-        enc_key
-            .0
-            .as_mut_slice()
-            .copy_from_slice(&buf[..CREDENTIAL_LEN]);
-        mac_key
-            .0
-            .as_mut_slice()
-            .copy_from_slice(&buf[CREDENTIAL_LEN..]);
-
-        Ok(EncMacKeys(enc_key, mac_key))
+        let mut emk = Self::empty();
+        emk.0.as_mut_slice().copy_from_slice(buf);
+        Ok(emk)
     }
 
     // Serializes this EncMacKey, and encrypts it into a cipher using another EncMacKeys.
     // The result is decryptable and the keys can be extracted with
     pub fn encrypt_serialized(&self, encrypt_with: &EncMacKeys) -> Result<Cipher, CipherError> {
-        const LEN: usize = EncMacKeys::total_len();
-        let mut data = SecureBuffer::<LEN>::from_pool();
-        self.store_to_slice(data.as_mut_slice())?;
-        Cipher::encrypt(data.as_slice(), encrypt_with)
+        Cipher::encrypt(self.0.as_slice(), encrypt_with)
     }
 
     pub fn decrypt_from(
@@ -248,10 +216,9 @@ pub(super) fn expand_master_key(master_key: &MasterKey) -> EncMacKeys {
     let enc_info = "enc".as_bytes();
     let mac_info = "mac".as_bytes();
 
-    let mut enc_key = EncryptionKey::new();
-    prk.expand(enc_info, enc_key.0.as_mut_slice()).unwrap();
-    let mut mac_key = MacKey::new();
-    prk.expand(mac_info, mac_key.0.as_mut_slice()).unwrap();
+    let mut emk = EncMacKeys::empty();
+    prk.expand(enc_info, emk.enc_mut()).unwrap();
+    prk.expand(mac_info, emk.mac_mut()).unwrap();
 
-    EncMacKeys::new(enc_key, mac_key)
+    emk
 }
