@@ -20,6 +20,16 @@ pub fn get_linux_keystore() -> anyhow::Result<Box<RefCell<dyn PlatformKeystore>>
     })))
 }
 
+impl Drop for LinuxKeystore {
+    fn drop(&mut self) {
+        if let Some(key) = self.lock_key.take()
+            && let Err(e) = key.invalidate()
+        {
+            log::warn!("Failed to invalidate key while dropping LinuxKeystore: {e}");
+        }
+    }
+}
+
 impl PlatformKeystore for LinuxKeystore {
     fn store_key(&mut self, key_data: &[u8]) -> anyhow::Result<()> {
         if let Some(existing_key) = self.lock_key.take() {
@@ -39,13 +49,14 @@ impl PlatformKeystore for LinuxKeystore {
 
     fn retrieve_key_to<'a>(&mut self, mut buf: &'a mut [u8]) -> anyhow::Result<&'a [u8]> {
         let key = self.lock_key.take().context("Lock key not present")?;
-        let count = key.read(&mut buf).context("Data read failed")?;
+        let read_res = key.read(&mut buf);
         if let Err(e) = key.invalidate() {
             log::warn!(
                 "Failed to invalidate lock key from keyring after retrieval: {:?}",
                 e
             );
         }
+        let count = read_res.context("Data read failed")?;
         Ok(&buf[..count])
     }
 }
