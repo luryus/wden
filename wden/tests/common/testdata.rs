@@ -405,7 +405,7 @@ pub fn prepare_attachment(
     attachment: &AttachmentItem,
 ) -> Result<AttachmentUploadData, CipherError> {
     // Generate a random attachment key
-    let attachment_key = EncMacKeys::secure_generate();
+    let attachment_key = EncMacKeys::secure_generate()?;
 
     // Encrypt the file data with the attachment key in binary format
     let encrypted_data = encrypt_attachment_binary(attachment.attachment_content, &attachment_key)?;
