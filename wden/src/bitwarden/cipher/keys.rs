@@ -204,7 +204,7 @@ pub fn decrypt_org_keys(
     private_key: &DerPrivateKey,
     org_key_cipher: &Cipher,
 ) -> Result<EncMacKeys, CipherError> {
-    let dec_cipher = org_key_cipher.decrypt_with_private_key(private_key)?;
+    let dec_cipher = Zeroizing::new(org_key_cipher.decrypt_with_private_key(private_key)?);
     EncMacKeys::from_slice(&dec_cipher)
 }
 
