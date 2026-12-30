@@ -11,10 +11,11 @@ use crate::{
 use anyhow::Context;
 use cipher::decrypt_symmetric_keys;
 use maybe_owned::MaybeOwned;
-use rayon::iter::{ParallelBridge, ParallelIterator};
+use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
 use std::{
     cell::RefCell,
+    cmp::Reverse,
     collections::HashMap,
     fmt::Display,
     marker::PhantomData,
@@ -91,34 +92,42 @@ pub struct Unlocked {
 }
 
 impl Unlocked {
+    fn get_organization_keys<'a>(
+        &self,
+        organization_id: &str,
+        user_keys: &EncMacKeys,
+        cache: Option<&'a HashMap<&str, EncMacKeys>>,
+    ) -> anyhow::Result<MaybeOwned<'a, EncMacKeys>> {
+        if let Some(c) = cache
+            && let Some(cached_keys) = c.get(organization_id)
+        {
+            return Ok(cached_keys.into());
+        }
+        Ok(self
+            .decrypt_organization_keys(organization_id, user_keys)?
+            .into())
+    }
+
     fn decrypt_organization_keys(
         &self,
         organization_id: &str,
         user_keys: &EncMacKeys,
     ) -> anyhow::Result<EncMacKeys> {
-        let organization = &self
+        let organization = self
             .organizations
             .get(organization_id)
             .with_context(|| format!("Org not found with id {organization_id}"))?;
-
-        // Organization.key is encrypted with the user private (RSA) key,
-        // get that first
-        let user_private_key = &self.token.private_key;
-        let decrypted_private_key = user_private_key.decrypt(user_keys)?.into();
-
-        // Then use the private key to decrypt the organization key
-        let org_key = cipher::decrypt_org_keys(&decrypted_private_key, &organization.key)?;
-        Ok(org_key)
+        let private_key = self.token.private_key.decrypt(user_keys)?.into();
+        Ok(cipher::decrypt_org_keys(&private_key, &organization.key)?)
     }
 
     fn get_keys_for_item(&self, item: &api::CipherItem) -> Option<EncMacKeys> {
         let user_keys = self.logged_in_data.decrypt_keys()?;
         let resolved =
             crate::bitwarden::keys::resolve_item_keys(item, user_keys.into(), |oid, uk| {
-                self.decrypt_organization_keys(oid, uk)
+                self.get_organization_keys(oid, uk, None)
                     .inspect_err(|e| log::warn!("Org key decryption failed: {e}"))
                     .ok()
-                    .map(|k| k.into())
             })?;
 
         match resolved {
@@ -136,21 +145,57 @@ impl Unlocked {
             .ok()
     }
 
-    fn get_org_keys_for_vault(&self) -> HashMap<&String, EncMacKeys> {
-        self.logged_in_data
-            .decrypt_keys()
-            .map(|uk| {
-                self.organizations
-                    .keys()
-                    .par_bridge()
-                    .filter_map(|oid| {
-                        self.decrypt_organization_keys(oid, &uk)
-                            .map(|key| (oid, key))
-                            .ok()
-                    })
-                    .collect()
+    fn get_org_key_cache_for_vault(&self, user_keys: &EncMacKeys) -> HashMap<&str, EncMacKeys> {
+        // Can't cache a big number of organisation keys because our SecureBuffer pool is limited.
+        // 16 has been determined as a "good" limit based on the current SecureBuffer pool size, its usage patterns,
+        // and the rayon thread limit for parallel decryption ops.
+        const ORG_KEY_CACHE_LIMIT: usize = 16;
+
+        let org_ids: Vec<_> = if self.organizations.len() > ORG_KEY_CACHE_LIMIT {
+            log::warn!(
+                "Only {ORG_KEY_CACHE_LIMIT} out of {} organizations will get decrypted keys cached. Performance may suffer.",
+                self.organizations.len()
+            );
+
+            // Prefer caching the biggest organisations (the ones with most items and collections), as they will benefit
+            // most from the cache.
+            let mut org_item_counts: HashMap<&str, usize> = self
+                .organizations
+                .keys()
+                .map(|oid| (oid.as_str(), 0))
+                .collect();
+            let org_ids = self
+                .vault_data
+                .values()
+                .filter_map(|i| i.organization_id.as_ref())
+                .chain(self.collections.values().map(|c| &c.organization_id));
+            for id in org_ids {
+                if let Some(c) = org_item_counts.get_mut(id.as_str()) {
+                    *c += 1;
+                }
+            }
+
+            let mut org_item_counts: Vec<_> = org_item_counts.into_iter().collect();
+            org_item_counts.sort_unstable_by_key(|(_, c)| Reverse(*c));
+
+            org_item_counts
+                .into_iter()
+                .map(|(oid, _)| oid)
+                .take(ORG_KEY_CACHE_LIMIT)
+                .collect()
+        } else {
+            self.organizations.keys().map(|s| s.as_str()).collect()
+        };
+
+        org_ids
+            .into_par_iter()
+            .filter_map(|oid| {
+                self.decrypt_organization_keys(oid, user_keys)
+                    .inspect_err(|e| log::warn!("Decrypting org {oid} keys failed: {e}"))
+                    .ok()
+                    .map(|key| (oid, key))
             })
-            .unwrap_or_default()
+            .collect()
     }
 }
 
@@ -504,8 +549,16 @@ impl<'a> StatefulUserData<'a, Unlocked> {
         self.state().get_keys_for_collection(collection)
     }
 
-    pub fn get_org_keys_for_vault(&self) -> HashMap<&String, EncMacKeys> {
-        self.state().get_org_keys_for_vault()
+    pub(super) fn organization_key_resolver<'cache>(
+        &'cache self,
+        cache: &'cache HashMap<&str, EncMacKeys>,
+    ) -> impl Fn(&String, &EncMacKeys) -> Option<MaybeOwned<'cache, EncMacKeys>> + Sync {
+        let unlocked = self.state();
+        move |oid, keys| unlocked.get_organization_keys(oid, keys, Some(cache)).ok()
+    }
+
+    pub fn get_org_key_cache_for_vault(&self, user_keys: &EncMacKeys) -> HashMap<&str, EncMacKeys> {
+        self.state().get_org_key_cache_for_vault(user_keys)
     }
 
     pub fn token(&self) -> Arc<TokenResponseSuccess> {

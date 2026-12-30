@@ -373,15 +373,14 @@ fn create_rows(user_data: &StatefulUserData<Unlocked>, user_keys: EncMacKeys) ->
     let before = Instant::now();
 
     // Find all organization keys we will need
-    let org_keys = user_data.get_org_keys_for_vault();
+    let org_keys = user_data.get_org_key_cache_for_vault(&user_keys);
     let vault_data = user_data.vault_data();
+    let resolve_org_keys = user_data.organization_key_resolver(&org_keys);
 
     let mut rows: Vec<Row> = vault_data
         .par_iter()
         .filter_map(|(id, ci)| {
-            let item_keys = resolve_item_keys(ci, (&user_keys).into(), |oid, _uk| {
-                org_keys.get(oid).map(|k| k.into())
-            })?;
+            let item_keys = resolve_item_keys(ci, (&user_keys).into(), &resolve_org_keys)?;
             Some(Row {
                 id: id.clone(),
                 name: ci.name.decrypt_to_string(&item_keys),
