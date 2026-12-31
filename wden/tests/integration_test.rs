@@ -1,19 +1,16 @@
-#[cfg(feature = "puppet-integration-tests")]
+#![cfg(feature = "puppet-integration-tests")]
+
 mod common;
 
-#[cfg(feature = "puppet-integration-tests")]
 #[tokio_test_shutdown_timeout::test]
 pub(crate) async fn test_normal_flows_pbkdf2() -> anyhow::Result<()> {
-    use std::time::Duration;
-
-    use anyhow::Context;
     use cursive::{
         backends::puppet::observed::ObservedPieceInterface,
         event::{Event, Key},
     };
     use wden::bitwarden::server::ServerConfiguration;
 
-    use helpers::*;
+    use common::puppet::*;
 
     let ctx = common::setup().await?;
     let profile_name = ctx.profile_name.clone();
@@ -24,19 +21,8 @@ pub(crate) async fn test_normal_flows_pbkdf2() -> anyhow::Result<()> {
             .unwrap(),
     );
 
-    println!("Launching...");
-    tokio::task::spawn_blocking(|| wden::ui::launch(profile_name, Some(server_config), true, true));
-
-    while wden::ui::launch::CURSIVE_PUPPET_IO.get().is_none() {
-        // hack
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-
-    let puppet_io = wden::ui::launch::CURSIVE_PUPPET_IO
-        .get()
-        .context("Failed to get IO")?;
-    let input = &puppet_io.0;
-    let output = &puppet_io.1;
+    let ui = launch_ui(profile_name, Some(server_config), true)?;
+    let (input, output) = (&ui.input, &ui.output);
 
     // Login
     println!("Logging in...");
@@ -198,66 +184,96 @@ pub(crate) async fn test_normal_flows_pbkdf2() -> anyhow::Result<()> {
     // Dismiss the download complete dialog
     input.send(Some(Event::Key(Key::Enter)))?;
 
-    input.send_timeout(Some(Event::Exit), Duration::from_secs(1))?;
+    ui.close().await?;
 
     Ok(())
 }
 
-#[cfg(feature = "puppet-integration-tests")]
-mod helpers {
-    use std::time::{Duration, Instant};
+#[tokio_test_shutdown_timeout::test]
+async fn api_key_login_refreshes_stored_kdf() -> anyhow::Result<()> {
+    use anyhow::Context;
+    use common::{
+        puppet::*,
+        user_init::{
+            PBKDF2_USER_EMAIL as EMAIL, PBKDF2_USER_MASTER_PW_HASH,
+            PBKDF2_USER_PASSWORD as PASSWORD,
+        },
+    };
+    use cursive::event::{Event, Key};
 
-    use cursive::{
-        XY,
-        backends::puppet::observed::ObservedScreen,
-        event::Event,
-        reexports::crossbeam_channel::{Receiver, RecvTimeoutError, SendError, Sender},
+    use wden::{
+        bitwarden::{
+            apikey::ApiKey,
+            cipher::{self, KeyDerivationFunction, PbkdfParameters},
+            server::ServerConfiguration,
+        },
+        profile::{ProfileData, ProfileStore},
     };
 
-    pub(super) fn wait_until_string_visible(
-        needle: &str,
-        recv: &Receiver<ObservedScreen>,
-    ) -> Result<ObservedScreen, RecvTimeoutError> {
-        const TIMEOUT: Duration = Duration::from_secs(15);
-        let deadline = Instant::now() + TIMEOUT;
+    let ctx = common::setup().await?;
+    let user_id = ctx.client.get_user_id().await?;
+    let response: serde_json::Value = ctx
+        .client
+        .post_response(
+            "/api/accounts/api-key",
+            &serde_json::json!({"masterPasswordHash": PBKDF2_USER_MASTER_PW_HASH}),
+        )
+        .await?;
+    let secret = response["apiKey"].as_str().context("Missing API key")?;
+    let api_key = ApiKey::new(EMAIL.into(), format!("user.{user_id}"), secret.into());
 
-        while Instant::now() < deadline {
-            let r = recv.recv_deadline(deadline)?;
-            if !r.find_occurences(needle).is_empty() {
-                return Ok(r);
-            }
-        }
+    // Simulate a profile saved before the account changed to 600,000 iterations.
+    let old = PbkdfParameters {
+        kdf: KeyDerivationFunction::Pbkdf2,
+        iterations: 100_000,
+        memory_mib: 0,
+        parallelism: 0,
+    };
+    let master = cipher::create_master_key(EMAIL, PASSWORD.as_bytes(), &old)?;
+    let profile = ctx.profile_name.clone();
+    let store = ProfileStore::new(&profile);
+    store.store(&ProfileData {
+        saved_email: Some(EMAIL.into()),
+        encrypted_api_key: Some(api_key.encrypt(&profile, &master, &old)?),
+        server_configuration: ServerConfiguration::single_host(
+            format!("http://localhost:{}", ctx.http_port).parse()?,
+        ),
+        ..Default::default()
+    })?;
 
-        Err(RecvTimeoutError::Timeout)
-    }
+    let login = async || -> anyhow::Result<_> {
+        let ui = launch_ui(profile.clone(), None, false)?;
+        let (input, output) = (&ui.input, &ui.output);
+        wait_until_string_visible("API key stored for email", output)?;
+        send_string(PASSWORD, input)?;
+        input.send(Some(Event::Key(Key::Enter)))?;
+        wait_until_string_visible(common::testdata::PERSONAL_LOGIN_1.name, output)?;
 
-    #[cfg(feature = "puppet-integration-tests")]
-    pub(super) fn send_string(
-        text: &str,
-        sender: &Sender<Option<Event>>,
-    ) -> Result<(), SendError<Option<Event>>> {
-        for c in text.chars() {
-            let ev = Some(Event::Char(c));
-            sender.send(ev)?;
-        }
-        Ok(())
-    }
+        input.send(Some(Event::CtrlChar('l')))?;
+        wait_until_string_visible("Vault locked", output)?;
+        send_string(PASSWORD, input)?;
+        input.send(Some(Event::Key(Key::Enter)))?;
+        wait_until_string_visible(common::testdata::PERSONAL_LOGIN_1.name, output)?;
+        ui.close().await?;
 
-    #[cfg(feature = "puppet-integration-tests")]
-    pub(super) fn click_position(
-        pos: XY<usize>,
-        sender: &Sender<Option<Event>>,
-    ) -> Result<(), SendError<Option<Event>>> {
-        sender.send(Some(Event::Mouse {
-            offset: XY::zero(),
-            position: pos,
-            event: cursive::event::MouseEvent::Press(cursive::event::MouseButton::Left),
-        }))?;
-        sender.send(Some(Event::Mouse {
-            offset: XY::zero(),
-            position: pos,
-            event: cursive::event::MouseEvent::Release(cursive::event::MouseButton::Left),
-        }))?;
-        Ok(())
-    }
+        store
+            .load()?
+            .encrypted_api_key
+            .context("Missing stored API key")
+    };
+
+    let saved = login().await?;
+    assert_eq!(saved.kdf_params().iterations, 600_000);
+    let current = cipher::create_master_key(EMAIL, PASSWORD.as_bytes(), saved.kdf_params())?;
+    let decrypted = saved.decrypt(&ctx.profile_name, EMAIL, &current)?;
+    assert!(decrypted.client_secret == secret);
+    assert_eq!(decrypted.client_id, api_key.client_id);
+
+    // With current KDF settings, logging in again should preserve the entire record.
+    let unchanged = login().await?;
+    assert_eq!(
+        serde_json::to_value(&saved)?,
+        serde_json::to_value(&unchanged)?
+    );
+    Ok(())
 }

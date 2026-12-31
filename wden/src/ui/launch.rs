@@ -12,40 +12,23 @@ use crate::{
 
 use super::{autolock, data::UserData, login::login_dialog};
 
-#[cfg(feature = "puppet-integration-tests")]
-use {
-    cursive::{
-        backends::puppet::observed::ObservedScreen,
-        event::Event,
-        reexports::crossbeam_channel::{Receiver, Sender},
-    },
-    std::sync::OnceLock,
-};
-
-#[cfg(feature = "puppet-integration-tests")]
-pub static CURSIVE_PUPPET_IO: OnceLock<(Sender<Option<Event>>, Receiver<ObservedScreen>)> =
-    OnceLock::new();
-
-#[cfg(not(feature = "puppet-integration-tests"))]
-fn build_cursive() -> CursiveRunnable {
-    cursive::default()
-}
-
-#[cfg(feature = "puppet-integration-tests")]
-fn build_cursive() -> CursiveRunnable {
-    // When running tests, use the puppet backend
-    CursiveRunnable::new::<std::convert::Infallible, _>(|| {
-        let backend = cursive::backends::puppet::Backend::init(Some(cursive::XY::new(80, 60)));
-        let puppet_output = backend.stream();
-        let puppet_input = backend.input();
-        CURSIVE_PUPPET_IO
-            .set((puppet_input, puppet_output))
-            .unwrap();
-        Ok(backend)
-    })
-}
-
 pub fn launch(
+    profile: String,
+    server_config: Option<ServerConfiguration>,
+    accept_invalid_certs: bool,
+    always_refresh_token_on_sync: bool,
+) {
+    launch_with_cursive(
+        cursive::default(),
+        profile,
+        server_config,
+        accept_invalid_certs,
+        always_refresh_token_on_sync,
+    );
+}
+
+pub fn launch_with_cursive(
+    mut siv: CursiveRunnable,
     profile: String,
     server_config: Option<ServerConfiguration>,
     accept_invalid_certs: bool,
@@ -65,8 +48,6 @@ pub fn launch(
     };
     let profile_name = global_settings.profile.clone();
 
-    let mut siv = build_cursive();
-
     siv.set_theme(custom_theme());
     let autolocker =
         autolock::start_autolocker(siv.cb_sink().clone(), global_settings.autolock_duration);
@@ -77,7 +58,8 @@ pub fn launch(
     ));
 
     siv.add_global_callback('§', Cursive::toggle_debug_console);
-    cursive::logger::init();
+    static LOGGER: std::sync::Once = std::sync::Once::new();
+    LOGGER.call_once(cursive::logger::init);
     log::set_max_level(log::LevelFilter::Info);
 
     siv.add_layer(login_dialog(
