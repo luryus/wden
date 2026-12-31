@@ -36,6 +36,56 @@ impl MasterKey {
         Ok(mk)
     }
 
+    /// Derives a key for encrypting API key details.
+    ///
+    /// The key is derived from the master key as follows:
+    /// 1. HKDF is first used to derive a key for the specific wden API key encryption scheme, for the profile name.
+    ///    This provides explicit domain separation.
+    /// 2. Argon2id is used with relatively heavy options. This mitigates the problem that
+    ///    the local encrypted data could be used as an "easier" brute force target than
+    ///    the Bitwarden server.
+    /// 3. HKDF is used to derive the final enc and mac keys.
+    pub fn api_key_keys(&self, profile: &str, salt: &[u8; 16]) -> Result<EncMacKeys, CipherError> {
+        let mut info = b"wden:apikey:v2:stretch".to_vec();
+        info.extend_from_slice(&(profile.len() as u64).to_be_bytes());
+        info.extend_from_slice(profile.as_bytes());
+
+        // 1) HKDF to get tmp key
+        let mut tmp_domain_key = SecureBuffer::<CREDENTIAL_LEN>::from_pool();
+        Hkdf::<Sha256>::from_prk(self.0.as_slice())
+            .unwrap()
+            .expand(&info, tmp_domain_key.as_mut_slice())
+            .unwrap();
+
+        // RFC 9106 recommended config; this is quite heavy already
+        // Changing these will require a new ApiKey storage format version
+        const ARGON2_PARAMS: argon2::Params =
+            match argon2::Params::new(64 * 1024, 3, 4, Some(CREDENTIAL_LEN)) {
+                Ok(x) => x,
+                Err(_) => panic!("Invalid Argon2 params"),
+            };
+        let kdf = argon2::Argon2::new(
+            argon2::Algorithm::Argon2id,
+            argon2::Version::V0x13,
+            ARGON2_PARAMS,
+        );
+        // 2) Argon2
+        let mut tmp_argon2_derived = SecureBuffer::<CREDENTIAL_LEN>::from_pool();
+        kdf.hash_password_into(
+            tmp_domain_key.as_slice(),
+            salt,
+            tmp_argon2_derived.as_mut_slice(),
+        )
+        .map_err(CipherError::KdfError)?;
+
+        // 3) Derive final keys
+        let prk = Hkdf::<Sha256>::from_prk(tmp_argon2_derived.as_slice()).unwrap();
+        let mut keys = EncMacKeys::empty();
+        prk.expand(b"wden:apikey:v2:enc", keys.enc_mut()).unwrap();
+        prk.expand(b"wden:apikey:v2:mac", keys.mac_mut()).unwrap();
+        Ok(keys)
+    }
+
     #[cfg(test)]
     pub(super) fn from_base64(b64_data: &str) -> Result<Self, base64::DecodeSliceError> {
         let mut key = Self::new();
@@ -208,7 +258,7 @@ pub fn decrypt_org_keys(
     EncMacKeys::from_slice(&dec_cipher)
 }
 
-pub(super) fn expand_master_key(master_key: &MasterKey) -> EncMacKeys {
+pub(in crate::bitwarden) fn expand_master_key(master_key: &MasterKey) -> EncMacKeys {
     type HkdfSha256 = Hkdf<Sha256>;
 
     let prk = HkdfSha256::from_prk(master_key.0.as_slice()).unwrap();
@@ -221,4 +271,22 @@ pub(super) fn expand_master_key(master_key: &MasterKey) -> EncMacKeys {
     prk.expand(mac_info, emk.mac_mut()).unwrap();
 
     emk
+}
+
+#[test]
+fn api_key_derivation_vector() {
+    let mut master = MasterKey::new();
+    master.buf_mut().fill(0);
+    let keys = master.api_key_keys("test", &[0; 16]).unwrap();
+    let vault = expand_master_key(&master);
+    assert_ne!(keys.enc(), vault.enc());
+    assert_ne!(keys.mac(), vault.mac());
+    assert_eq!(
+        BASE64_STANDARD.encode(keys.enc()),
+        "L0+mUyro0AswuaQUN8ErQUxaE4XF/ZktxEra9UIviJw="
+    );
+    assert_eq!(
+        BASE64_STANDARD.encode(keys.mac()),
+        "cBt2E9sQWADHk9GLtOska6Y/0pO7XmqrffCAfWdVq7Y="
+    );
 }

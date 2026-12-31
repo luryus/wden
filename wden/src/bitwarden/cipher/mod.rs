@@ -158,7 +158,7 @@ impl FromStr for Cipher {
                     mac,
                 })
             }
-            _ => unimplemented!(),
+            _ => Err(CipherError::InvalidCipherStringFormat),
         }
     }
 }

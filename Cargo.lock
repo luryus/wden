@@ -4326,6 +4326,7 @@ dependencies = [
  "sha2 0.11.3",
  "simple_pam_auth",
  "tabled",
+ "tempfile",
  "testcontainers",
  "thiserror 2.0.27",
  "tokio",

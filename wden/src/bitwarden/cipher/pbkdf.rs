@@ -3,7 +3,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, digest::OutputSizeUser};
 
-use super::{CipherError, EncMacKeys, MasterKey};
+use super::{CipherError, MasterKey};
 
 pub trait Pbkdf {
     fn create_master_key(
@@ -11,20 +11,15 @@ pub trait Pbkdf {
         user_email: &str,
         user_password: &[u8],
     ) -> Result<MasterKey, CipherError>;
-
-    fn derive_enc_mac_keys(&self, password: &[u8], salt: &str) -> Result<EncMacKeys, CipherError> {
-        let master_key = self.create_master_key(salt, password)?;
-        Ok(super::expand_master_key(&master_key))
-    }
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy)]
+#[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]
 pub enum KeyDerivationFunction {
     Pbkdf2,
     Argon2id,
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, PartialEq, Eq, Clone)]
 pub struct PbkdfParameters {
     pub kdf: KeyDerivationFunction,
     pub iterations: u32,
