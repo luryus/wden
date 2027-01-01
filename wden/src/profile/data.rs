@@ -22,7 +22,12 @@ pub struct ProfileData {
     pub device_id: String,
     #[serde(default)]
     pub server_configuration: ServerConfiguration,
-    #[serde(default)]
+    // Ignore the old encrypted_api_key field and drop it on the next write.
+    #[serde(
+        default,
+        rename = "encrypted_api_key_v2",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub encrypted_api_key: Option<EncryptedApiKey>,
     #[serde(default)]
     pub experimental_unlock_with_biometrics: bool,

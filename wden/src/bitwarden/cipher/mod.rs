@@ -6,7 +6,7 @@ use base64::prelude::*;
 use cbc::cipher::KeyIvInit;
 use hmac::digest::{InvalidLength, MacError};
 use hmac::{Hmac, KeyInit, Mac};
-use rsa::{Oaep, PublicKey, PrivateKey, pkcs8::DecodePrivateKey};
+use rsa::{Oaep, PrivateKey, PublicKey, pkcs8::DecodePrivateKey};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use sha1::Sha1;
 use sha2::Sha256;
@@ -44,6 +44,8 @@ pub enum CipherError {
     KdfError(argon2::Error),
     #[error("RSA Encryption failed")]
     RsaEncryptionFailed(#[from] rsa::Error),
+    #[error("Random number generation failed")]
+    RngFailed(#[from] rand::rngs::SysError),
 }
 
 #[derive(Clone, Default)]
@@ -156,7 +158,7 @@ impl FromStr for Cipher {
                     mac,
                 })
             }
-            _ => unimplemented!(),
+            _ => Err(CipherError::InvalidCipherStringFormat),
         }
     }
 }
@@ -207,13 +209,13 @@ impl Cipher {
         // Generate iv of 128 bits (AES block size)
         let iv: [u8; 128 / 8] = rand::random();
         let iv = Vec::from(iv);
-        let aes = Aes256CbcEnc::new_from_slices(keys.enc().data(), &iv)
+        let aes = Aes256CbcEnc::new_from_slices(keys.enc(), &iv)
             .map_err(CipherError::InvalidKeyOrIvLength)?;
 
         let ct = aes.encrypt_padded_vec::<Pkcs7>(content);
 
-        let mut hmac = HmacSha256::new_from_slice(keys.mac().data())
-            .map_err(CipherError::InvalidKeyOrIvLength)?;
+        let mut hmac =
+            HmacSha256::new_from_slice(keys.mac()).map_err(CipherError::InvalidKeyOrIvLength)?;
         hmac.update(&iv);
         hmac.update(&ct);
         let mac = hmac.finalize().into_bytes().to_vec();
@@ -229,7 +231,8 @@ impl Cipher {
     pub fn encrypt_pub_key(content: &[u8], public_key: &PublicKey) -> Result<Self, CipherError> {
         // Rsa2048OaepSha1B64 is what the Bitwarden frontend uses
         let oaep = rsa::oaep::Oaep::<Sha1>::new();
-        let mut rng = rand::rng();
+        // Use SysRng over ThreadRng because SysRng is stateless; we don't want the rng state to remain in memory.
+        let mut rng = rand::rngs::SysRng;
         let enc_data = public_key.encrypt(&mut rng, oaep, content)?;
 
         Ok(Self::Value {
@@ -295,14 +298,14 @@ impl Cipher {
             type Aes256CbcDec = cbc::Decryptor<Aes256>;
             type HmacSha256 = Hmac<Sha256>;
 
-            let mut hmac = HmacSha256::new_from_slice(keys.mac().data()).unwrap();
+            let mut hmac = HmacSha256::new_from_slice(keys.mac()).unwrap();
 
             hmac.update(iv);
             hmac.update(ct);
             hmac.verify_slice(mac)
                 .map_err(CipherError::MacVerificationFailed)?;
 
-            let aes = Aes256CbcDec::new_from_slices(keys.enc().data(), iv.as_slice())
+            let aes = Aes256CbcDec::new_from_slices(keys.enc(), iv.as_slice())
                 .context("Initializing AES failed")?;
 
             let decrypted = aes
@@ -324,14 +327,14 @@ impl Cipher {
             type Aes256CbcDec = cbc::Decryptor<Aes256>;
             type HmacSha256 = Hmac<Sha256>;
 
-            let mut hmac = HmacSha256::new_from_slice(keys.mac().data()).unwrap();
+            let mut hmac = HmacSha256::new_from_slice(keys.mac()).unwrap();
             let data = [&iv[..], &ct[..]].concat();
 
             hmac.update(&data);
             hmac.verify_slice(mac)
                 .map_err(CipherError::MacVerificationFailed)?;
 
-            let aes = Aes256CbcDec::new_from_slices(keys.enc().data(), iv.as_slice())
+            let aes = Aes256CbcDec::new_from_slices(keys.enc(), iv.as_slice())
                 .context("Initializing AES failed")?;
 
             let decrypted = aes
@@ -545,6 +548,44 @@ mod tests {
         pub const TEST_CIPHER_STRING: &str = "2.OixUIKgN6/vWRoSvC0aTCA==\
              |Ts7tpWXO28X2l7XSU4trsA==\
              |q6Vz+/1QADVZRwZ1qoPoRoSvVd01A6le+nbSQxjmGDI=";
+    }
+
+    #[test]
+    fn test_master_key_encryption_round_trip() {
+        let master_key = MasterKey::from_base64(testdata::USER_MASTER_KEY_PBKDF2_B64).unwrap();
+        let keys = EncMacKeys::secure_generate().unwrap();
+        let encrypted = master_key.encrypt(&keys).unwrap();
+        let decrypted = MasterKey::decrypt_from(&encrypted, &keys).unwrap();
+
+        assert_eq!(
+            decrypted.base64_encoded().as_str(),
+            testdata::USER_MASTER_KEY_PBKDF2_B64
+        );
+    }
+
+    #[test]
+    fn test_master_key_decryption_rejects_wrong_keys() {
+        let master_key = MasterKey::from_base64(testdata::USER_MASTER_KEY_PBKDF2_B64).unwrap();
+        let keys = EncMacKeys::secure_generate().unwrap();
+        let wrong_keys = EncMacKeys::secure_generate().unwrap();
+        let encrypted = master_key.encrypt(&keys).unwrap();
+
+        assert!(matches!(
+            MasterKey::decrypt_from(&encrypted, &wrong_keys),
+            Err(CipherError::MacVerificationFailed(_))
+        ));
+    }
+
+    #[test]
+    fn test_master_key_decryption_rejects_invalid_lengths() {
+        let keys = EncMacKeys::secure_generate().unwrap();
+        for len in [31, 33] {
+            let encrypted = Cipher::encrypt(&[0; 33][..len], &keys).unwrap();
+            assert!(matches!(
+                MasterKey::decrypt_from(&encrypted, &keys),
+                Err(CipherError::InvalidKeyLength)
+            ));
+        }
     }
 
     #[test]

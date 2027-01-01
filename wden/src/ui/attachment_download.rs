@@ -105,7 +105,7 @@ fn do_download(siv: &mut Cursive, item_id: &str, attachment_id: &str, save_path:
 
     let ud = siv.get_user_data().with_unlocked_state().unwrap();
     let global_settings = ud.global_settings().clone();
-    let access_token = ud.get_token_object().access_token.clone();
+    let access_token = ud.token().access_token.clone();
 
     let item_id = item_id.to_string();
     let attachment_id = attachment_id.to_string();

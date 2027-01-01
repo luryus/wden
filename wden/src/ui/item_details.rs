@@ -40,8 +40,6 @@ pub fn item_detail_dialog(
     }
     let keys = keys?;
 
-    log::info!("Item: {:?}", item);
-
     let dialog_contents = match item.data {
         CipherData::Login(..) => login_dialog_contents(item, &keys),
         CipherData::SecureNote(..) => note_dialog_contents(item, &keys),
@@ -99,9 +97,12 @@ pub fn item_detail_dialog(
     let mut ev = OnEventView::new(dialog);
 
     if let CipherData::Login(li) = &item.data {
-        let password = li.password.decrypt_to_string(&keys);
         ev.set_on_event('p', move |siv| {
-            super::clipboard::clip_expiring_string(password.clone(), 30);
+            // Get password from the textview that already holds it
+            let pw_textview: ViewRef<PaddedView<SecretTextView>> =
+                siv.find_name("password_textview").unwrap();
+            let pw = pw_textview.get_inner().get_content();
+            super::clipboard::clip_expiring_string(pw.to_owned(), 30);
             show_copy_notification(siv, "Password copied");
         });
 

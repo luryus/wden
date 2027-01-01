@@ -5,16 +5,17 @@ use crate::{
         cipher::{self, Cipher, EncMacKeys, MasterKey, MasterPasswordHash, PbkdfParameters},
     },
     profile::{GlobalSettings, ProfileStore},
-    ui::lock::EncryptedLockData,
+    ui::lock::{EncryptedLockData, LockData},
     util::keystore::PlatformKeystore,
 };
 use anyhow::Context;
 use cipher::decrypt_symmetric_keys;
 use maybe_owned::MaybeOwned;
-use rayon::iter::{ParallelBridge, ParallelIterator};
+use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
 use std::{
     cell::RefCell,
+    cmp::Reverse,
     collections::HashMap,
     fmt::Display,
     marker::PhantomData,
@@ -91,34 +92,42 @@ pub struct Unlocked {
 }
 
 impl Unlocked {
+    fn get_organization_keys<'a>(
+        &self,
+        organization_id: &str,
+        user_keys: &EncMacKeys,
+        cache: Option<&'a HashMap<&str, EncMacKeys>>,
+    ) -> anyhow::Result<MaybeOwned<'a, EncMacKeys>> {
+        if let Some(c) = cache
+            && let Some(cached_keys) = c.get(organization_id)
+        {
+            return Ok(cached_keys.into());
+        }
+        Ok(self
+            .decrypt_organization_keys(organization_id, user_keys)?
+            .into())
+    }
+
     fn decrypt_organization_keys(
         &self,
         organization_id: &str,
         user_keys: &EncMacKeys,
     ) -> anyhow::Result<EncMacKeys> {
-        let organization = &self
+        let organization = self
             .organizations
             .get(organization_id)
             .with_context(|| format!("Org not found with id {organization_id}"))?;
-
-        // Organization.key is encrypted with the user private (RSA) key,
-        // get that first
-        let user_private_key = &self.token.private_key;
-        let decrypted_private_key = user_private_key.decrypt(user_keys)?.into();
-
-        // Then use the private key to decrypt the organization key
-        let org_key = cipher::decrypt_org_keys(&decrypted_private_key, &organization.key)?;
-        Ok(org_key)
+        let private_key = self.token.private_key.decrypt(user_keys)?.into();
+        Ok(cipher::decrypt_org_keys(&private_key, &organization.key)?)
     }
 
     fn get_keys_for_item(&self, item: &api::CipherItem) -> Option<EncMacKeys> {
         let user_keys = self.logged_in_data.decrypt_keys()?;
         let resolved =
             crate::bitwarden::keys::resolve_item_keys(item, user_keys.into(), |oid, uk| {
-                self.decrypt_organization_keys(oid, uk)
+                self.get_organization_keys(oid, uk, None)
                     .inspect_err(|e| log::warn!("Org key decryption failed: {e}"))
                     .ok()
-                    .map(|k| k.into())
             })?;
 
         match resolved {
@@ -136,21 +145,57 @@ impl Unlocked {
             .ok()
     }
 
-    fn get_org_keys_for_vault(&self) -> HashMap<&String, EncMacKeys> {
-        self.logged_in_data
-            .decrypt_keys()
-            .map(|uk| {
-                self.organizations
-                    .keys()
-                    .par_bridge()
-                    .filter_map(|oid| {
-                        self.decrypt_organization_keys(oid, &uk)
-                            .map(|key| (oid, key))
-                            .ok()
-                    })
-                    .collect()
+    fn get_org_key_cache_for_vault(&self, user_keys: &EncMacKeys) -> HashMap<&str, EncMacKeys> {
+        // Can't cache a big number of organisation keys because our SecureBuffer pool is limited.
+        // 16 has been determined as a "good" limit based on the current SecureBuffer pool size, its usage patterns,
+        // and the rayon thread limit for parallel decryption ops.
+        const ORG_KEY_CACHE_LIMIT: usize = 16;
+
+        let org_ids: Vec<_> = if self.organizations.len() > ORG_KEY_CACHE_LIMIT {
+            log::warn!(
+                "Only {ORG_KEY_CACHE_LIMIT} out of {} organizations will get decrypted keys cached. Performance may suffer.",
+                self.organizations.len()
+            );
+
+            // Prefer caching the biggest organisations (the ones with most items and collections), as they will benefit
+            // most from the cache.
+            let mut org_item_counts: HashMap<&str, usize> = self
+                .organizations
+                .keys()
+                .map(|oid| (oid.as_str(), 0))
+                .collect();
+            let org_ids = self
+                .vault_data
+                .values()
+                .filter_map(|i| i.organization_id.as_ref())
+                .chain(self.collections.values().map(|c| &c.organization_id));
+            for id in org_ids {
+                if let Some(c) = org_item_counts.get_mut(id.as_str()) {
+                    *c += 1;
+                }
+            }
+
+            let mut org_item_counts: Vec<_> = org_item_counts.into_iter().collect();
+            org_item_counts.sort_unstable_by_key(|(_, c)| Reverse(*c));
+
+            org_item_counts
+                .into_iter()
+                .map(|(oid, _)| oid)
+                .take(ORG_KEY_CACHE_LIMIT)
+                .collect()
+        } else {
+            self.organizations.keys().map(|s| s.as_str()).collect()
+        };
+
+        org_ids
+            .into_par_iter()
+            .filter_map(|oid| {
+                self.decrypt_organization_keys(oid, user_keys)
+                    .inspect_err(|e| log::warn!("Decrypting org {oid} keys failed: {e}"))
+                    .ok()
+                    .map(|key| (oid, key))
             })
-            .unwrap_or_default()
+            .collect()
     }
 }
 
@@ -161,21 +206,23 @@ pub struct Locked {
     vault_data: Arc<HashMap<String, CipherItem>>,
     organizations: Arc<HashMap<String, Organization>>,
     collections: Arc<HashMap<String, Collection>>,
-    encrypted_lock_data: cipher::Cipher,
+    encrypted_lock_data: EncryptedLockData,
     user_pw_encrypted_lock_key: Cipher,
     keystore: Option<Box<RefCell<dyn PlatformKeystore>>>,
     collection_selection: CollectionSelection,
-    api_key: Option<Arc<ApiKey>>,
 }
 
 pub struct Unlocking {
-    logged_in_data: LoggedIn,
-    vault_data: Arc<HashMap<String, CipherItem>>,
-    organizations: Arc<HashMap<String, Organization>>,
-    collections: Arc<HashMap<String, Collection>>,
-    encrypted_lock_data: cipher::Cipher,
-    user_pw_encrypted_lock_key: Cipher,
-    collection_selection: CollectionSelection,
+    locked_data: Locked,
+    master_key: Arc<MasterKey>,
+}
+
+impl Unlocking {
+    fn decrypt_keys(&self) -> anyhow::Result<EncMacKeys> {
+        let token_key = &self.locked_data.encrypted_user_key;
+        let master_key = &self.master_key;
+        decrypt_symmetric_keys(token_key, master_key).context("Decrypting keys failed")
+    }
 }
 
 enum AppStateData {
@@ -431,7 +478,7 @@ impl<'a> StatefulUserData<'a, Unlocked> {
 
     pub fn into_locked(
         self,
-        encrypted_lock_data: Cipher,
+        encrypted_lock_data: EncryptedLockData,
         user_pw_encrypted_lock_key: Cipher,
         keystore: Option<Box<RefCell<dyn PlatformKeystore>>>,
         collection_selection: CollectionSelection,
@@ -457,7 +504,6 @@ impl<'a> StatefulUserData<'a, Unlocked> {
             user_pw_encrypted_lock_key,
             keystore,
             collection_selection,
-            api_key: unlocked_data.logged_in_data.refreshing_data.api_key,
         };
 
         self.user_data.state_data = AppStateData::Locked(locked_data);
@@ -503,16 +549,32 @@ impl<'a> StatefulUserData<'a, Unlocked> {
         self.state().get_keys_for_collection(collection)
     }
 
-    pub fn get_org_keys_for_vault(&self) -> HashMap<&String, EncMacKeys> {
-        self.state().get_org_keys_for_vault()
+    pub(super) fn organization_key_resolver<'cache>(
+        &'cache self,
+        cache: &'cache HashMap<&str, EncMacKeys>,
+    ) -> impl Fn(&String, &EncMacKeys) -> Option<MaybeOwned<'cache, EncMacKeys>> + Sync {
+        let unlocked = self.state();
+        move |oid, keys| unlocked.get_organization_keys(oid, keys, Some(cache)).ok()
     }
 
-    pub fn get_token_object(&self) -> &TokenResponseSuccess {
-        &self.state().token
+    pub fn get_org_key_cache_for_vault(&self, user_keys: &EncMacKeys) -> HashMap<&str, EncMacKeys> {
+        self.state().get_org_key_cache_for_vault(user_keys)
+    }
+
+    pub fn token(&self) -> Arc<TokenResponseSuccess> {
+        self.state().token.clone()
     }
 
     pub fn master_key(&self) -> &MasterKey {
         &self.state().logged_in_data.refreshing_data.master_key
+    }
+
+    pub fn api_key(&self) -> Option<Arc<ApiKey>> {
+        self.state().logged_in_data.refreshing_data.api_key.clone()
+    }
+
+    pub fn email(&self) -> &Arc<String> {
+        &self.state().logged_in_data.refreshing_data.email
     }
 }
 
@@ -521,31 +583,41 @@ impl<'a> StatefulUserData<'a, Unlocking> {
         get_state_data!(&self.user_data.state_data, AppStateData::Unlocking)
     }
 
-    pub fn decrypt_lock_data(&self) -> anyhow::Result<EncryptedLockData> {
+    pub fn decrypt_lock_data(&self) -> anyhow::Result<LockData> {
         let s = self.state();
-        let keys = s
-            .logged_in_data
-            .decrypt_keys()
-            .context("Decrypting keys failed")?;
+        let keys = s.decrypt_keys()?;
 
-        let lock_keys = EncMacKeys::decrypt_from(&s.user_pw_encrypted_lock_key, &keys)?;
-        EncryptedLockData::decrypt_from(&s.encrypted_lock_data, &lock_keys)
+        let lock_keys = EncMacKeys::decrypt_from(&s.locked_data.user_pw_encrypted_lock_key, &keys)?;
+        s.locked_data.encrypted_lock_data.decrypt_data(&lock_keys)
     }
 
     pub fn collection_selection(&self) -> CollectionSelection {
-        self.state().collection_selection.clone()
+        self.state().locked_data.collection_selection.clone()
     }
 
-    pub fn into_unlocked(self, token: Arc<TokenResponseSuccess>) -> StatefulUserData<'a, Unlocked> {
+    pub fn into_unlocked(
+        self,
+        token: Arc<TokenResponseSuccess>,
+        api_key: Option<Arc<ApiKey>>,
+    ) -> StatefulUserData<'a, Unlocked> {
         let state_data =
             std::mem::replace(&mut self.user_data.state_data, AppStateData::Intermediate);
         let unlocking_data = get_state_data!(state_data, AppStateData::Unlocking);
+        let locked_data = unlocking_data.locked_data;
 
         let unlocked_data = Unlocked {
-            logged_in_data: unlocking_data.logged_in_data,
-            organizations: unlocking_data.organizations,
-            vault_data: unlocking_data.vault_data,
-            collections: unlocking_data.collections,
+            logged_in_data: LoggedIn {
+                refreshing_data: Refreshing {
+                    email: locked_data.email,
+                    pbkdf: locked_data.pbkdf,
+                    master_key: unlocking_data.master_key,
+                    api_key,
+                },
+                encrypted_user_key: locked_data.encrypted_user_key,
+            },
+            organizations: locked_data.organizations,
+            vault_data: locked_data.vault_data,
+            collections: locked_data.collections,
             token,
         };
 
@@ -568,10 +640,6 @@ impl<'a> StatefulUserData<'a, Locked> {
         &self.state().pbkdf
     }
 
-    pub fn api_key(&self) -> Option<Arc<ApiKey>> {
-        self.state().api_key.clone()
-    }
-
     pub fn encrypted_user_key(&self) -> &Cipher {
         &self.state().encrypted_user_key
     }
@@ -584,35 +652,18 @@ impl<'a> StatefulUserData<'a, Locked> {
         self.state().keystore.as_ref().map(|x| x.as_ref())
     }
 
-    pub fn encrypted_lock_data(&self) -> &Cipher {
+    pub fn encrypted_lock_data(&self) -> &EncryptedLockData {
         &self.state().encrypted_lock_data
     }
 
-    pub fn into_unlocking(
-        self,
-        master_key: Arc<MasterKey>,
-        api_key: Option<Arc<ApiKey>>,
-    ) -> StatefulUserData<'a, Unlocking> {
+    pub fn into_unlocking(self, master_key: Arc<MasterKey>) -> StatefulUserData<'a, Unlocking> {
         let state_data =
             std::mem::replace(&mut self.user_data.state_data, AppStateData::Intermediate);
         let locked_data = get_state_data!(state_data, AppStateData::Locked);
 
         let unlocking_data = Unlocking {
-            logged_in_data: LoggedIn {
-                refreshing_data: Refreshing {
-                    email: locked_data.email,
-                    pbkdf: locked_data.pbkdf,
-                    master_key,
-                    api_key,
-                },
-                encrypted_user_key: locked_data.encrypted_user_key,
-            },
-            organizations: locked_data.organizations,
-            vault_data: locked_data.vault_data,
-            collections: locked_data.collections,
-            encrypted_lock_data: locked_data.encrypted_lock_data,
-            collection_selection: locked_data.collection_selection,
-            user_pw_encrypted_lock_key: locked_data.user_pw_encrypted_lock_key,
+            locked_data,
+            master_key,
         };
 
         self.user_data.state_data = AppStateData::Unlocking(unlocking_data);

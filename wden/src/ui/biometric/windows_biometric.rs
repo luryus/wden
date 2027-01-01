@@ -46,14 +46,14 @@ pub fn start_verify_biometric_auth<F: FnOnce(&mut Cursive, bool) + Send + 'stati
             Ok::<bool, anyhow::Error>(result == UserConsentVerificationResult::Verified)
         },
         move |siv, res: Result<bool, anyhow::Error>| {
-            // Remove the progress dialog if it's still there
-            if siv.find_name::<Dialog>(HELLO_DIALOG_NAME).is_some() {
-                siv.pop_layer();
-            }
-
             // Don't execute callback if user cancelled while we were waiting
             if cancelled.load(Ordering::Relaxed) {
                 return;
+            }
+
+            // Remove the progress dialog if it's still there
+            if siv.find_name::<Dialog>(HELLO_DIALOG_NAME).is_some() {
+                siv.pop_layer();
             }
 
             match res {

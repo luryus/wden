@@ -16,6 +16,7 @@ pub fn start_verify_biometric_auth<F: FnOnce(&mut Cursive, bool) + Send + 'stati
     let username = get_username()?;
 
     let cancelled = Arc::new(AtomicBool::new(false));
+    let cancelled2 = Arc::clone(&cancelled);
     let cb_sink = cursive.cb_sink().clone();
 
     let cb = move |_is_error: bool, msg: &str| {
@@ -31,7 +32,10 @@ pub fn start_verify_biometric_auth<F: FnOnce(&mut Cursive, bool) + Send + 'stati
         .msg_callback(cb)
         .build()?;
 
-    cursive.async_op(async move { client.authenticate() }, |siv, res| {
+    cursive.async_op(async move { client.authenticate() }, move |siv, res| {
+        if cancelled2.load(Ordering::Relaxed) {
+            return;
+        }
         pop_pam_msg_dialog(siv);
         match res {
             Ok(()) => callback(siv, true),
@@ -63,6 +67,9 @@ fn replace_pam_msg_dialog(
 ) {
     let msg = msg.into();
     cb_sink.send_msg(Box::new(move |siv| {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return;
+        }
         pop_pam_msg_dialog(siv);
         let dialog = Dialog::text(msg).button("Cancel", move |siv| {
             siv.pop_layer();

@@ -1,11 +1,14 @@
 use std::time::{Duration, Instant};
 
-use crate::{bitwarden::{
-    self,
-    api::CipherItem,
-    cipher::{Cipher, EncMacKeys},
-    keys::resolve_item_keys,
-}, ui::search::SearchIndex};
+use crate::{
+    bitwarden::{
+        self,
+        api::CipherItem,
+        cipher::{Cipher, EncMacKeys},
+        keys::resolve_item_keys,
+    },
+    ui::search::SearchIndex,
+};
 use bitwarden::api::CipherData;
 use cursive::{
     Cursive, View,
@@ -24,7 +27,7 @@ use zeroize::ZeroizeOnDrop;
 
 use super::{
     collections::{CollectionSelection, show_collection_filter},
-    util::cursive_ext::{CursiveErrorExt, CursiveExt},
+    util::cursive_ext::CursiveExt,
 };
 use super::{
     data::{StatefulUserData, Unlocked},
@@ -228,11 +231,7 @@ fn vault_view(
         .on_event(Event::CtrlChar('s'), |siv| {
             do_sync(siv, false);
         })
-        .on_event(Event::CtrlChar('l'), |siv| {
-            if let Err(e) = lock_vault(siv) {
-                e.fatal_err_dialog(siv);
-            }
-        })
+        .on_event(Event::CtrlChar('l'), lock_vault)
         .on_event('p', |siv| {
             copy_current_item_field(siv, Copyable::Password);
         })
@@ -374,15 +373,14 @@ fn create_rows(user_data: &StatefulUserData<Unlocked>, user_keys: EncMacKeys) ->
     let before = Instant::now();
 
     // Find all organization keys we will need
-    let org_keys = user_data.get_org_keys_for_vault();
+    let org_keys = user_data.get_org_key_cache_for_vault(&user_keys);
     let vault_data = user_data.vault_data();
+    let resolve_org_keys = user_data.organization_key_resolver(&org_keys);
 
     let mut rows: Vec<Row> = vault_data
         .par_iter()
         .filter_map(|(id, ci)| {
-            let item_keys = resolve_item_keys(ci, (&user_keys).into(), |oid, _uk| {
-                org_keys.get(oid).map(|k| k.into())
-            })?;
+            let item_keys = resolve_item_keys(ci, (&user_keys).into(), &resolve_org_keys)?;
             Some(Row {
                 id: id.clone(),
                 name: ci.name.decrypt_to_string(&item_keys),

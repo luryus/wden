@@ -76,7 +76,12 @@ impl ProfileStore {
         std::fs::create_dir_all(&self.config_dir)?;
         let serialized = serde_json::to_vec_pretty(data)?;
 
-        std::fs::write(&self.profile_config_file, serialized)
+        use std::io::Write;
+        let mut file = tempfile::NamedTempFile::new_in(&self.config_dir)?;
+        file.write_all(&serialized)?;
+        file.as_file().sync_all()?;
+        file.persist(&self.profile_config_file)?;
+        Ok(())
     }
 
     pub fn edit<F>(&self, editor: F) -> Result<(), anyhow::Error>
@@ -99,4 +104,48 @@ fn profile_file_path(profile_name: &str) -> PathBuf {
 fn get_config_dir() -> PathBuf {
     let dirs = ProjectDirs::from("com.lkoskela", "", "wden").unwrap();
     dirs.config_dir().to_path_buf()
+}
+
+#[test]
+fn failed_replacement_preserves_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = ProfileStore {
+        config_dir: dir.path().into(),
+        profile_config_file: dir.path().join("profile.json"),
+    };
+    store.store(&ProfileData::default()).unwrap();
+    let before = std::fs::read(&store.profile_config_file).unwrap();
+    // Force staging to fail without relying on process permissions.
+    store.config_dir = store.profile_config_file.clone();
+    assert!(
+        store
+            .edit(|data| data.saved_email = Some("changed".into()))
+            .is_err()
+    );
+    assert_eq!(std::fs::read(&store.profile_config_file).unwrap(), before);
+}
+
+#[test]
+fn rewrite_removes_legacy_api_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ProfileStore {
+        config_dir: dir.path().into(),
+        profile_config_file: dir.path().join("profile.json"),
+    };
+    let mut profile = serde_json::to_value(ProfileData::default()).unwrap();
+    profile["encrypted_api_key"] = serde_json::json!({"encrypted_key": "old", "pbkdf_params": {}});
+    std::fs::write(
+        &store.profile_config_file,
+        serde_json::to_vec(&profile).unwrap(),
+    )
+    .unwrap();
+    assert!(store.load().unwrap().encrypted_api_key.is_none());
+    store
+        .edit(|data| data.saved_email = Some("changed".into()))
+        .unwrap();
+    let rewritten: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&store.profile_config_file).unwrap()).unwrap();
+    assert!(rewritten.get("encrypted_api_key").is_none());
+    assert_eq!(rewritten["saved_email"], "changed");
+    assert_eq!(rewritten["device_id"], profile["device_id"]);
 }

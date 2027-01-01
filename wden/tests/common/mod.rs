@@ -8,13 +8,14 @@ use user_init::{PBKDF2_USER_EMAIL, PBKDF2_USER_MASTER_PW_HASH, PBKDF2_USER_PASSW
 use wden::profile;
 
 mod api;
+pub mod puppet;
 pub mod testdata;
-mod user_init;
+pub mod user_init;
 mod vault_init;
 
 pub struct IntegrationTestContext {
     _container: ContainerAsync<GenericImage>,
-    _client: VaultwardenClient,
+    pub client: VaultwardenClient,
     pub http_port: u16,
     pub profile_name: String,
 }
@@ -44,7 +45,7 @@ pub async fn setup() -> anyhow::Result<IntegrationTestContext> {
 
     Ok(IntegrationTestContext {
         _container: container,
-        _client: client,
+        client,
         http_port,
         profile_name,
     })

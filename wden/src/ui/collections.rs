@@ -63,16 +63,24 @@ where
     let ud = cursive.get_user_data().with_unlocked_state().unwrap();
 
     let collections = ud.collections();
-    let org_keys = ud.get_org_keys_for_vault();
+    let Some(user_keys) = ud.decrypt_keys() else {
+        cursive.add_layer(Dialog::info(
+            "Could not decrypt user keys to load collections.",
+        ));
+        return;
+    };
+    let mut collection_items: Vec<_> = {
+        let org_keys = ud.get_org_key_cache_for_vault(&user_keys);
+        let resolve_org_keys = ud.organization_key_resolver(&org_keys);
 
-    let mut collection_items: Vec<_> = collections
-        .values()
-        .filter_map(|c| {
-            org_keys
-                .get(&c.organization_id)
-                .map(|keys| (c.name.decrypt_to_string(keys), c.id.clone()))
-        })
-        .collect();
+        collections
+            .values()
+            .filter_map(|c| {
+                resolve_org_keys(&c.organization_id, &user_keys)
+                    .map(|keys| (c.name.decrypt_to_string(&keys), c.id.clone()))
+            })
+            .collect()
+    };
     collection_items.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
     let dialog = CollectionFilterDialog::new(collection_items, selection_callback);

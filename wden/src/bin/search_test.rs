@@ -69,7 +69,7 @@ fn main() -> std::io::Result<()> {
     let mut cursive = Cursive::default();
     cursive.set_user_data(user_data);
 
-    let edit = EditView::default().on_edit(|siv, text, cursor| {
+    let edit = EditView::default().on_edit(|siv, text, _cursor| {
         let (nuc_list, status) = siv
             .with_user_data(|ud: &mut UserData| {
                 let nuc_start = Instant::now();

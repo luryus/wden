@@ -12,54 +12,41 @@ use crate::{
 
 use super::{autolock, data::UserData, login::login_dialog};
 
-#[cfg(feature = "puppet-integration-tests")]
-use {
-    cursive::{
-        backends::puppet::observed::ObservedScreen,
-        event::Event,
-        reexports::crossbeam_channel::{Receiver, Sender},
-    },
-    std::sync::OnceLock,
-};
-
-#[cfg(feature = "puppet-integration-tests")]
-pub static CURSIVE_PUPPET_IO: OnceLock<(Sender<Option<Event>>, Receiver<ObservedScreen>)> =
-    OnceLock::new();
-
-#[cfg(not(feature = "puppet-integration-tests"))]
-fn build_cursive() -> CursiveRunnable {
-    cursive::default()
-}
-
-#[cfg(feature = "puppet-integration-tests")]
-fn build_cursive() -> CursiveRunnable {
-    // When running tests, use the puppet backend
-    CursiveRunnable::new::<std::convert::Infallible, _>(|| {
-        let backend = cursive::backends::puppet::Backend::init(Some(cursive::XY::new(80, 60)));
-        let puppet_output = backend.stream();
-        let puppet_input = backend.input();
-        CURSIVE_PUPPET_IO
-            .set((puppet_input, puppet_output))
-            .unwrap();
-        Ok(backend)
-    })
-}
-
 pub fn launch(
     profile: String,
     server_config: Option<ServerConfiguration>,
     accept_invalid_certs: bool,
     always_refresh_token_on_sync: bool,
 ) {
-    let (global_settings, profile_data, profile_store) = load_profile(
+    launch_with_cursive(
+        cursive::default(),
         profile,
         server_config,
         accept_invalid_certs,
         always_refresh_token_on_sync,
     );
-    let profile_name = global_settings.profile.clone();
+}
 
-    let mut siv = build_cursive();
+pub fn launch_with_cursive(
+    mut siv: CursiveRunnable,
+    profile: String,
+    server_config: Option<ServerConfiguration>,
+    accept_invalid_certs: bool,
+    always_refresh_token_on_sync: bool,
+) {
+    let (global_settings, profile_data, profile_store) = match load_profile(
+        profile,
+        server_config,
+        accept_invalid_certs,
+        always_refresh_token_on_sync,
+    ) {
+        Ok(settings) => settings,
+        Err(error) => {
+            eprintln!("Cannot open wden profile: {error:#}");
+            return;
+        }
+    };
+    let profile_name = global_settings.profile.clone();
 
     siv.set_theme(custom_theme());
     let autolocker =
@@ -71,7 +58,8 @@ pub fn launch(
     ));
 
     siv.add_global_callback('§', Cursive::toggle_debug_console);
-    cursive::logger::init();
+    static LOGGER: std::sync::Once = std::sync::Once::new();
+    LOGGER.call_once(cursive::logger::init);
     log::set_max_level(log::LevelFilter::Info);
 
     siv.add_layer(login_dialog(
@@ -109,9 +97,18 @@ pub fn load_profile(
     server_configuration: Option<ServerConfiguration>,
     accept_invalid_certs: bool,
     always_refresh_on_sync: bool,
-) -> (GlobalSettings, ProfileData, ProfileStore) {
+) -> anyhow::Result<(GlobalSettings, ProfileData, ProfileStore)> {
     let profile_store = ProfileStore::new(&profile_name);
-    let mut profile_data = profile_store.load().unwrap_or_default();
+    let mut profile_data = match profile_store.load() {
+        Ok(data) => data,
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            ProfileData::default()
+        }
+        Err(e) => return Err(e),
+    };
 
     let global_settings = GlobalSettings {
         profile: profile_name,
@@ -120,17 +117,14 @@ pub fn load_profile(
         device_id: profile_data.device_id.clone(),
         accept_invalid_certs,
         always_refresh_token_on_sync: always_refresh_on_sync,
-        encrypted_api_key: profile_data.encrypted_api_key.clone(),
         use_biometric_unlock: profile_data.experimental_unlock_with_biometrics,
     };
 
     // Write new settings
     profile_data.server_configuration = global_settings.server_configuration.clone();
-    profile_store
-        .store(&profile_data)
-        .expect("Failed to write profile settings");
+    profile_store.store(&profile_data)?;
 
-    (global_settings, profile_data, profile_store)
+    Ok((global_settings, profile_data, profile_store))
 }
 
 fn custom_theme() -> Theme {

@@ -1,9 +1,7 @@
 use base64::prelude::*;
 use hkdf::Hkdf;
-use rand::Rng;
 use rsa::{PublicKey, pkcs8::DecodePrivateKey};
 use secure_buffer::SecureBuffer;
-use serde::{Deserialize, Serialize, de::Visitor};
 use sha2::Sha256;
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
@@ -19,6 +17,73 @@ impl MasterKey {
 
     pub(super) fn buf_mut(&mut self) -> &mut [u8] {
         self.0.as_mut_slice()
+    }
+
+    // Encrypts this MasterKey into a cipher using given EncMacKeys.
+    // The result is decryptable with the same keys using decrypt_from.
+    pub fn encrypt(&self, keys: &EncMacKeys) -> Result<Cipher, CipherError> {
+        Cipher::encrypt(self.0.as_slice(), keys)
+    }
+
+    pub fn decrypt_from(cipher: &Cipher, keys: &EncMacKeys) -> Result<Self, CipherError> {
+        let mut buf = SecureBuffer::<{ secure_buffer::MAX_LEN }>::from_pool();
+        let dec_cipher = cipher.decrypt_to(keys, buf.as_mut_slice())?;
+        if dec_cipher.len() != CREDENTIAL_LEN {
+            return Err(CipherError::InvalidKeyLength);
+        }
+        let mut mk = Self::new();
+        mk.buf_mut().copy_from_slice(dec_cipher);
+        Ok(mk)
+    }
+
+    /// Derives a key for encrypting API key details.
+    ///
+    /// The key is derived from the master key as follows:
+    /// 1. HKDF is first used to derive a key for the specific wden API key encryption scheme, for the profile name.
+    ///    This provides explicit domain separation.
+    /// 2. Argon2id is used with relatively heavy options. This mitigates the problem that
+    ///    the local encrypted data could be used as an "easier" brute force target than
+    ///    the Bitwarden server.
+    /// 3. HKDF is used to derive the final enc and mac keys.
+    pub fn api_key_keys(&self, profile: &str, salt: &[u8; 16]) -> Result<EncMacKeys, CipherError> {
+        let mut info = b"wden:apikey:v2:stretch".to_vec();
+        info.extend_from_slice(&(profile.len() as u64).to_be_bytes());
+        info.extend_from_slice(profile.as_bytes());
+
+        // 1) HKDF to get tmp key
+        let mut tmp_domain_key = SecureBuffer::<CREDENTIAL_LEN>::from_pool();
+        Hkdf::<Sha256>::from_prk(self.0.as_slice())
+            .unwrap()
+            .expand(&info, tmp_domain_key.as_mut_slice())
+            .unwrap();
+
+        // RFC 9106 recommended config; this is quite heavy already
+        // Changing these will require a new ApiKey storage format version
+        const ARGON2_PARAMS: argon2::Params =
+            match argon2::Params::new(64 * 1024, 3, 4, Some(CREDENTIAL_LEN)) {
+                Ok(x) => x,
+                Err(_) => panic!("Invalid Argon2 params"),
+            };
+        let kdf = argon2::Argon2::new(
+            argon2::Algorithm::Argon2id,
+            argon2::Version::V0x13,
+            ARGON2_PARAMS,
+        );
+        // 2) Argon2
+        let mut tmp_argon2_derived = SecureBuffer::<CREDENTIAL_LEN>::from_pool();
+        kdf.hash_password_into(
+            tmp_domain_key.as_slice(),
+            salt,
+            tmp_argon2_derived.as_mut_slice(),
+        )
+        .map_err(CipherError::KdfError)?;
+
+        // 3) Derive final keys
+        let prk = Hkdf::<Sha256>::from_prk(tmp_argon2_derived.as_slice()).unwrap();
+        let mut keys = EncMacKeys::empty();
+        prk.expand(b"wden:apikey:v2:enc", keys.enc_mut()).unwrap();
+        prk.expand(b"wden:apikey:v2:mac", keys.mac_mut()).unwrap();
+        Ok(keys)
     }
 
     #[cfg(test)]
@@ -41,68 +106,6 @@ impl MasterKey {
     }
 }
 
-impl Clone for MasterKey {
-    fn clone(&self) -> Self {
-        let mut new_key = Self::new();
-        new_key.buf_mut().copy_from_slice(self.0.as_slice());
-        new_key
-    }
-}
-
-impl Serialize for MasterKey {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_bytes(self.0.as_slice())
-    }
-}
-
-impl<'de> Deserialize<'de> for MasterKey {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        deserializer.deserialize_bytes(MasterKeyBytesVisitor)
-    }
-}
-
-struct MasterKeyBytesVisitor;
-impl<'de> Visitor<'de> for MasterKeyBytesVisitor {
-    type Value = MasterKey;
-
-    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(formatter, "exactly {} bytes", CREDENTIAL_LEN)
-    }
-
-    fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E>
-    where
-        E: serde::de::Error,
-    {
-        if v.len() != CREDENTIAL_LEN {
-            Err(E::invalid_length(v.len(), &self))
-        } else {
-            let mut master_key = MasterKey::new();
-            master_key.buf_mut().copy_from_slice(v);
-            Ok(master_key)
-        }
-    }
-
-    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-    where
-        A: serde::de::SeqAccess<'de>,
-    {
-        let mut master_key = MasterKey::new();
-        let buf = master_key.buf_mut();
-        for (i, byte) in buf.iter_mut().enumerate() {
-            *byte = seq
-                .next_element()?
-                .ok_or_else(|| serde::de::Error::invalid_length(i, &self))?;
-        }
-        Ok(master_key)
-    }
-}
-
 pub struct MasterPasswordHash(SecureBuffer<'static, CREDENTIAL_LEN>);
 impl MasterPasswordHash {
     fn new() -> Self {
@@ -120,49 +123,37 @@ impl Default for MasterPasswordHash {
     }
 }
 
-pub struct EncryptionKey(SecureBuffer<'static, CREDENTIAL_LEN>);
-impl EncryptionKey {
-    fn new() -> Self {
-        Self(SecureBuffer::from_pool())
-    }
-
-    pub(super) fn data(&self) -> &[u8] {
-        self.0.as_slice()
-    }
-}
-
-pub struct MacKey(SecureBuffer<'static, CREDENTIAL_LEN>);
-impl MacKey {
-    fn new() -> Self {
-        Self(SecureBuffer::from_pool())
-    }
-
-    pub(super) fn data(&self) -> &[u8] {
-        self.0.as_slice()
-    }
-}
-
-pub struct EncMacKeys(EncryptionKey, MacKey);
+pub struct EncMacKeys(SecureBuffer<'static, { EncMacKeys::total_len() }>);
 impl EncMacKeys {
-    pub fn new(enc: EncryptionKey, mac: MacKey) -> Self {
-        Self(enc, mac)
-    }
-    pub fn enc(&self) -> &EncryptionKey {
-        &self.0
-    }
-    pub fn mac(&self) -> &MacKey {
-        &self.1
+    fn empty() -> Self {
+        Self(SecureBuffer::from_pool())
     }
 
-    pub fn secure_generate() -> Self {
-        let mut enc = EncryptionKey::new();
-        let mut mac = MacKey::new();
+    fn enc_mut(&mut self) -> &mut [u8] {
+        &mut self.0.as_mut_slice()[..CREDENTIAL_LEN]
+    }
 
-        let mut rng = rand::rng();
-        rng.fill_bytes(enc.0.as_mut_slice());
-        rng.fill_bytes(mac.0.as_mut_slice());
+    fn mac_mut(&mut self) -> &mut [u8] {
+        &mut self.0.as_mut_slice()[CREDENTIAL_LEN..]
+    }
 
-        Self(enc, mac)
+    pub(super) fn enc(&self) -> &[u8] {
+        &self.0.as_slice()[..CREDENTIAL_LEN]
+    }
+    pub(super) fn mac(&self) -> &[u8] {
+        &self.0.as_slice()[CREDENTIAL_LEN..]
+    }
+
+    pub fn secure_generate() -> Result<Self, CipherError> {
+        use rand::TryRng;
+
+        let mut emk = Self::empty();
+
+        // Use SysRng over ThreadRng because SysRng is stateless; we don't want the rng state to remain in memory.
+        let mut rng = rand::rngs::SysRng;
+        rng.try_fill_bytes(emk.0.as_mut_slice())?;
+
+        Ok(emk)
     }
 
     pub const fn total_len() -> usize {
@@ -173,10 +164,7 @@ impl EncMacKeys {
         if buf.len() < Self::total_len() {
             return Err(CipherError::InvalidKeyLength);
         }
-
-        buf[..32].copy_from_slice(self.enc().data());
-        buf[32..].copy_from_slice(self.mac().data());
-
+        buf[..self.0.len()].copy_from_slice(self.0.as_slice());
         Ok(())
     }
 
@@ -184,29 +172,15 @@ impl EncMacKeys {
         if buf.len() != Self::total_len() {
             return Err(CipherError::InvalidKeyLength);
         }
-
-        let mut enc_key = EncryptionKey::new();
-        let mut mac_key = MacKey::new();
-
-        enc_key
-            .0
-            .as_mut_slice()
-            .copy_from_slice(&buf[..CREDENTIAL_LEN]);
-        mac_key
-            .0
-            .as_mut_slice()
-            .copy_from_slice(&buf[CREDENTIAL_LEN..]);
-
-        Ok(EncMacKeys(enc_key, mac_key))
+        let mut emk = Self::empty();
+        emk.0.as_mut_slice().copy_from_slice(buf);
+        Ok(emk)
     }
 
     // Serializes this EncMacKey, and encrypts it into a cipher using another EncMacKeys.
     // The result is decryptable and the keys can be extracted with
     pub fn encrypt_serialized(&self, encrypt_with: &EncMacKeys) -> Result<Cipher, CipherError> {
-        const LEN: usize = EncMacKeys::total_len();
-        let mut data = SecureBuffer::<LEN>::from_pool();
-        self.store_to_slice(data.as_mut_slice())?;
-        Cipher::encrypt(data.as_slice(), encrypt_with)
+        Cipher::encrypt(self.0.as_slice(), encrypt_with)
     }
 
     pub fn decrypt_from(
@@ -280,11 +254,11 @@ pub fn decrypt_org_keys(
     private_key: &DerPrivateKey,
     org_key_cipher: &Cipher,
 ) -> Result<EncMacKeys, CipherError> {
-    let dec_cipher = org_key_cipher.decrypt_with_private_key(private_key)?;
+    let dec_cipher = Zeroizing::new(org_key_cipher.decrypt_with_private_key(private_key)?);
     EncMacKeys::from_slice(&dec_cipher)
 }
 
-pub(super) fn expand_master_key(master_key: &MasterKey) -> EncMacKeys {
+pub(in crate::bitwarden) fn expand_master_key(master_key: &MasterKey) -> EncMacKeys {
     type HkdfSha256 = Hkdf<Sha256>;
 
     let prk = HkdfSha256::from_prk(master_key.0.as_slice()).unwrap();
@@ -292,10 +266,27 @@ pub(super) fn expand_master_key(master_key: &MasterKey) -> EncMacKeys {
     let enc_info = "enc".as_bytes();
     let mac_info = "mac".as_bytes();
 
-    let mut enc_key = EncryptionKey::new();
-    prk.expand(enc_info, enc_key.0.as_mut_slice()).unwrap();
-    let mut mac_key = MacKey::new();
-    prk.expand(mac_info, mac_key.0.as_mut_slice()).unwrap();
+    let mut emk = EncMacKeys::empty();
+    prk.expand(enc_info, emk.enc_mut()).unwrap();
+    prk.expand(mac_info, emk.mac_mut()).unwrap();
 
-    EncMacKeys::new(enc_key, mac_key)
+    emk
+}
+
+#[test]
+fn api_key_derivation_vector() {
+    let mut master = MasterKey::new();
+    master.buf_mut().fill(0);
+    let keys = master.api_key_keys("test", &[0; 16]).unwrap();
+    let vault = expand_master_key(&master);
+    assert_ne!(keys.enc(), vault.enc());
+    assert_ne!(keys.mac(), vault.mac());
+    assert_eq!(
+        BASE64_STANDARD.encode(keys.enc()),
+        "L0+mUyro0AswuaQUN8ErQUxaE4XF/ZktxEra9UIviJw="
+    );
+    assert_eq!(
+        BASE64_STANDARD.encode(keys.mac()),
+        "cBt2E9sQWADHk9GLtOska6Y/0pO7XmqrffCAfWdVq7Y="
+    );
 }

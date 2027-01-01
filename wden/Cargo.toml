@@ -14,21 +14,24 @@ puppet-integration-tests = []
 [dependencies]
 base64 = "0.23"
 rand = "0.10"
+tempfile = "3"
 
 # Crypto crates (RustCrypto)
 aes = { version = "0.9", features = ["zeroize"] }
 cbc = { version = "0.2", features = ["zeroize", "alloc"] }
 rsa = "0.10"
-sha1 = "0.11"
-sha2 = "0.11"
-hmac = "0.13"
+sha1 = { version = "0.11", features = ["zeroize"] }
+sha2 = { version = "0.11", features = ["zeroize"] }
+hmac = { version = "0.13", features = ["zeroize"] }
 pbkdf2 = "0.13"
 hkdf = "0.13"
 argon2 = { version = "0.6", features = ["zeroize"] }
+# Enable zeroization of Argon2's internal Blake2 hash state.
+blake2 = { version = "0.11", default-features = false, features = ["zeroize"] }
 
 uuid = { version = "1.23", features = ["v4"] }
 
-serde = { version = "1.0", features = ["derive"] }
+serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 serde_repr = "0.1"
 tokio = { version = "1.48", features = ["full"] }
@@ -51,6 +54,7 @@ console = "0.16.3"
 rpassword = "8.0"
 rayon = "1.10.0"
 zeroizing-alloc = "0.1.0"
+secmem-proc = "0.3.9"
 secure_buffer = { path = "../crates/secure_buffer" }
 nucleo-matcher = { version = "0.3.1", default-features = false, features = [
     "unicode-normalization",

@@ -113,17 +113,16 @@ pub fn new_search_index(entries: Vec<SearchEntry>) -> SearchIndex {
 
 fn get_search_entries(ud: &StatefulUserData<'_, Unlocked>) -> Option<Vec<SearchEntry>> {
     let vd = ud.vault_data();
-    let org_keys = ud.get_org_keys_for_vault();
     let user_keys = ud.decrypt_keys()?;
+    let org_key_cache = ud.get_org_key_cache_for_vault(&user_keys);
+    let resolve_org_keys = ud.organization_key_resolver(&org_key_cache);
 
     let res = vd
         .par_iter()
         .filter_map(|(k, v)| {
             // Get appropriate keys for this item
             let item_keys =
-                bitwarden::keys::resolve_item_keys(v, (&user_keys).into(), |oid, _uk| {
-                    org_keys.get(oid).map(|k| k.into())
-                })?;
+                bitwarden::keys::resolve_item_keys(v, (&user_keys).into(), &resolve_org_keys)?;
 
             // All items: name
             let mut fields = vec![v.name.decrypt_to_string(&item_keys)];

@@ -129,6 +129,7 @@ struct Opts {
 
 #[tokio::main]
 async fn main() {
+    secmem_proc::harden_process().expect("Process hardening failed");
     setup_rayon_thread_pool();
 
     let opts: Opts = Opts::parse();
@@ -246,7 +247,7 @@ async fn store_api_keys(
     spinner.enable_steady_tick(Duration::from_millis(200));
 
     let (global_settings, _profile_data, profile_store) =
-        wden::ui::launch::load_profile(profile, server_config, accept_invalid_certs, false);
+        wden::ui::launch::load_profile(profile, server_config, accept_invalid_certs, false)?;
 
     let client = wden::bitwarden::api::ApiClient::new(
         &global_settings.server_configuration,
@@ -274,44 +275,37 @@ async fn store_api_keys(
         global_settings.profile
     );
 
-    let mut password: String;
-
-    loop {
+    let master_key = loop {
         print!(
             "{}",
             style(":: Enter master password: ").bold().bright().white()
         );
         std::io::stdout().flush().unwrap();
 
-        password = rpassword::read_password()?;
+        let password = zeroize::Zeroizing::new(rpassword::read_password()?);
 
         let spinner = ProgressBar::new_spinner();
         spinner.set_message("Validating password");
         spinner.enable_steady_tick(Duration::from_millis(200));
 
-        let check_res = cipher::create_master_key(&email, password.as_bytes(), &pbkdf_params)
-            .and_then(|mk| cipher::decrypt_symmetric_keys(&token_res.key, &mk));
-
+        let master_key = cipher::create_master_key(&email, password.as_bytes(), &pbkdf_params)?;
+        let valid = cipher::decrypt_symmetric_keys(&token_res.key, &master_key).is_ok();
         spinner.finish_and_clear();
-
-        if check_res.is_ok() {
-            break;
-        } else {
-            println!("Invalid password.")
+        if valid {
+            break master_key;
         }
-    }
+        println!("Invalid password.");
+    };
 
     let spinner = ProgressBar::new_spinner();
     spinner.set_message("Encrypting API key");
     spinner.enable_steady_tick(Duration::from_millis(200));
 
-    let enc_api_key = api_key.encrypt(&global_settings.profile, &email, password.as_bytes())?;
-    profile_store
-        .edit(|d| {
-            d.saved_email = Some(email);
-            d.encrypted_api_key = Some(enc_api_key);
-        })
-        .unwrap();
+    let enc_api_key = api_key.encrypt(&global_settings.profile, &master_key, &pbkdf_params)?;
+    profile_store.edit(|d| {
+        d.saved_email = Some(email);
+        d.encrypted_api_key = Some(enc_api_key);
+    })?;
 
     spinner.finish_and_clear();
 

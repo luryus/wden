@@ -3,6 +3,7 @@ use std::sync::Arc;
 use anyhow::Context;
 use cursive::{
     Cursive, View,
+    event::Callback,
     theme::Effect,
     traits::{Nameable, Resizable},
     view::{Margins, Selector},
@@ -15,10 +16,9 @@ use crate::{
     bitwarden::{
         self,
         api::{ApiClient, TokenResponse, TwoFactorProviderType},
-        apikey::ApiKey,
         cipher::{self, MasterKey, MasterPasswordHash, PbkdfParameters},
     },
-    profile::{GlobalSettings, ProfileStore},
+    profile::ProfileStore,
     ui::new_dev_verification::new_device_verify_dialog,
 };
 
@@ -147,15 +147,7 @@ fn submit_login(c: &mut Cursive) {
 
 fn read_password_value(cursive: &mut Cursive) -> Option<SecureBufferVec<256>> {
     cursive.call_on_name(VIEW_NAME_PASSWORD, |view: &mut SecretEditView| {
-        let input_pw = view.get_content_bytes();
-        assert!(
-            input_pw.len() <= 256,
-            "Password length exceeds maximum expected length"
-        );
-
-        let mut pw_buf = SecureBufferVec::<256>::new();
-        pw_buf.with_vec_mut(|vec| vec.extend_from_slice(input_pw));
-        pw_buf
+        view.get_content_vec()
     })
 }
 
@@ -166,6 +158,7 @@ fn submit_api_key_login(c: &mut Cursive, email: String) {
     let ud = c.get_user_data().with_logged_out_state().unwrap();
     let global_settings = ud.global_settings().clone();
 
+    let store = ud.profile_store();
     let password = read_password_value(c).unwrap();
 
     c.pop_layer();
@@ -178,17 +171,38 @@ fn submit_api_key_login(c: &mut Cursive, email: String) {
                 &global_settings.device_id,
                 global_settings.accept_invalid_certs,
             );
-            async {
-                let api_key = do_api_key_prelogin(&email, password.vec(), &global_settings).await?;
-                do_login_with_api_key(&client, &email, password.vec(), &api_key)
-                    .await
-                    .map(|(t, mk, kdf)| (t, mk, kdf, email, Arc::new(api_key)))
-            }
-            .await
+            let profile_name = &global_settings.profile;
+
+            // Get encrypted API key details
+            let data = store.load()?;
+            anyhow::ensure!(data.saved_email.as_deref() == Some(email.as_str()), "Profile email changed");
+            let stored = data.encrypted_api_key.context("No stored API key")?;
+
+            // Decrypt the API key
+            let master_key = cipher::create_master_key(&email, password.vec(), stored.kdf_params())?;
+            let api_key = stored.decrypt(profile_name, &email, &master_key)
+                .context("Cannot decrypt API key. Check your password or re-enroll if your master password changed.")?;
+
+            // Authenticate (get auth token) with the API key
+            let token = client.get_token_with_api_key(&api_key).await?;
+
+            // Check if the account kdf parameters have changed and if the API key needs to be re-encrypted
+            let params = token.pbkdf_parameters().context("Missing account KDF parameters")?;
+            // verify_login returns new master_key if the kdf parameters have changed
+            let (master_key, refresh) = stored.verify_login(master_key, &email, password.vec(), &params, &token.key)?;
+
+            let failed = if refresh {
+                let rewrite_res = api_key.encrypt(profile_name, &master_key, &params)
+                    .and_then(|eak| store.edit(|data| data.encrypted_api_key = Some(eak)));
+                rewrite_res.is_err()
+            } else {
+                false
+            };
+            Ok((TokenResponse::Success(Box::new(token)), Arc::new(master_key), Arc::new(params), email, Arc::new(api_key), failed))
         },
         move |siv, res| {
             match res {
-                Ok((t, mk, kdf, em, ak)) => {
+                Ok((t, mk, kdf, em, ak, failed)) => {
                     siv.get_user_data()
                         .with_logged_out_state()
                         .unwrap()
@@ -200,7 +214,16 @@ fn submit_api_key_login(c: &mut Cursive, email: String) {
                             Some(ak),
                         );
 
-                    handle_login_response(siv, Ok(t), em, true);
+                    if failed {
+                        siv.pop_layer();
+                        let resume_login = Callback::from_fn_once(move |siv| {
+                            handle_login_response(siv, Ok(t), em, true);
+                        });
+                        siv.add_layer(Dialog::text("Could not update API key encryption. The existing protection remains in place. wden will retry on your next login.")
+                            .button("Continue", move |siv| resume_login(siv)));
+                    } else {
+                        handle_login_response(siv, Ok(t), em, true);
+                    }
                 }
                 Err(e) => handle_login_response(siv, Err(e), email2, true),
             };
@@ -306,18 +329,6 @@ async fn do_prelogin(
     ))
 }
 
-async fn do_api_key_prelogin(
-    email: &str,
-    password: &[u8],
-    global_settings: &GlobalSettings,
-) -> Result<ApiKey, anyhow::Error> {
-    let enc_api_key = global_settings
-        .encrypted_api_key
-        .as_ref()
-        .context("Api key was not present in global settings")?;
-    ApiKey::decrypt(enc_api_key, &global_settings.profile, email, password)
-}
-
 pub async fn do_login(
     client: &ApiClient,
     email: &str,
@@ -366,24 +377,4 @@ pub async fn do_login(
     }
 
     Ok(token_res)
-}
-
-pub async fn do_login_with_api_key(
-    client: &ApiClient,
-    email: &str,
-    password: &[u8],
-    api_key: &ApiKey,
-) -> Result<(TokenResponse, Arc<MasterKey>, Arc<PbkdfParameters>), anyhow::Error> {
-    let token_res = client.get_token_with_api_key(api_key).await?;
-
-    let pbkdf_params = token_res
-        .pbkdf_parameters()
-        .context("Token did not contain pbkdf params")?;
-    let master_key = cipher::create_master_key(email, password, &pbkdf_params)?;
-
-    Ok((
-        TokenResponse::Success(Box::new(token_res)),
-        Arc::new(master_key),
-        Arc::new(pbkdf_params),
-    ))
 }
